@@ -176,7 +176,7 @@ check "top bar shows the sand timer when stopped" "true false" \
 ev "$IND.menu.open(false); 'opened'" >/dev/null
 sleep 0.8
 check "popup menu is open" "true" "$(ev "$IND.menu.isOpen")"
-check "fixed panel size" "900x640" \
+check "fixed panel size" "740x530" \
     "$(ev "const r = $IND._panel.root; Math.round(r.width) + 'x' + Math.round(r.height)")"
 
 MENU_RECT="$(ev "const a = $IND.menu.actor; [Math.round(a.x), Math.round(a.y), Math.round(a.width), Math.round(a.height)].join(',')")"
@@ -256,11 +256,20 @@ EVENTS="$(call_json GetEntries "'$PROJECT_ID'")"
 check "stopped session appears in project entries" "1" \
     "$(python3 -c 'import json,sys; print(len(json.load(sys.stdin)["entries"]))' <<< "$EVENTS")"
 check "entries panel shows one row" "1" \
-    "$(ev "const page = $IND._panel._pages.get('timer'); page.entriesList.get_children().length")"
+    "$(ev "const page = $IND._panel._pages.get('timer'); page.entriesList.get_children().filter(r => r.get_style_class_name().includes('tt-entry-row')).length")"
 capture timer-idle 1.0 || true
 
+check "entries are grouped under a local-day heading" "true" \
+    "$(ev "const page = $IND._panel._pages.get('timer'); page.entriesList.get_children().some(r => r.get_style_class_name().includes('tt-entry-day'))")"
+ev "const page = $IND._panel._pages.get('timer'); page._selectHistoryProject(''); 'all-projects'" >/dev/null
+sleep 0.5
+check "history toggle shows all projects" "All projects:true" \
+    "$(ev "const page = $IND._panel._pages.get('timer'); page.historyDd.label.text + ':' + page.entriesList.get_children().some(r => r.get_style_class_name().includes('tt-entry-row'))")"
+ev "const page = $IND._panel._pages.get('timer'); page._selectHistoryProject('$PROJECT_ID'); 'project-history'" >/dev/null
+sleep 0.5
+
 # Edit the tracked entry through the real edit dialog.
-ev "const p = $IND._panel; const page = p._pages.get('timer'); const row = page.entriesList.get_children()[0]; const btn = row.get_last_child().get_first_child(); btn.emit('clicked', btn); 'edit-clicked'" >/dev/null
+ev "const p = $IND._panel; const page = p._pages.get('timer'); const row = page.entriesList.get_children().find(r => r.get_style_class_name().includes('tt-entry-row')); const btn = row.get_last_child().get_first_child(); btn.emit('clicked', btn); 'edit-clicked'" >/dev/null
 sleep 0.5
 check "edit entry dialog opens" "true" "$(ev "$IND._panel.overlay.dialogOpen")"
 capture edit-entry 1.0 || true
@@ -271,7 +280,13 @@ EVENTS="$(call_json GetEntries "'$PROJECT_ID'")"
 check "edited task name is saved and one entry remains" "1:Edited chapter" \
     "$(python3 -c 'import json,sys; es=json.load(sys.stdin)["entries"]; print(str(len(es)) + ":" + es[0]["task_name"])' <<< "$EVENTS")"
 check "entries panel shows edited task" "Edited chapter" \
-    "$(ev "$IND._panel._pages.get('timer').entriesList.get_children()[0].get_children()[1].text")"
+    "$(ev "const page = $IND._panel._pages.get('timer'); const row = page.entriesList.get_children().find(r => r.get_style_class_name().includes('tt-entry-row')); row.get_first_child().taskLabel.text")"
+
+ev "const p = $IND._panel; const page = p._pages.get('timer'); const row = page.entriesList.get_children().find(r => r.get_style_class_name().includes('tt-entry-row')); row.get_first_child().emit('clicked', row.get_first_child()); 'reuse-clicked'" >/dev/null
+sleep 0.3
+check "clicking an entry prefills a valid start" "Edited chapter:Thesis:Writing:true" \
+    "$(ev "const page = $IND._panel._pages.get('timer'); [page.taskEntry.text, page._selectedProject()?.name, page._selectedType()?.name, page._validStart].join(':')")"
+ev "const page = $IND._panel._pages.get('timer'); page._resetStartForm(); 'reset-reuse'" >/dev/null
 
 # Manual Entry page via its own controls.
 ev "const p = $IND._panel; p.setTab('manual'); 'manual'" >/dev/null
@@ -362,8 +377,8 @@ sleep 0.5
 
 # Delete the tracked entry through the real confirmation dialog.
 check "previous entries show both entries" "2" \
-    "$(ev "$IND._panel._pages.get('timer').entriesList.get_children().length")"
-ev "const p = $IND._panel; const page = p._pages.get('timer'); const row = page.entriesList.get_children().find(r => r.get_children()[1].text === 'Edited chapter'); const btn = row.get_last_child().get_last_child(); btn.emit('clicked', btn); 'delete-clicked'" >/dev/null
+    "$(ev "const page = $IND._panel._pages.get('timer'); page.entriesList.get_children().filter(r => r.get_style_class_name().includes('tt-entry-row')).length")"
+ev "const p = $IND._panel; const page = p._pages.get('timer'); const row = page.entriesList.get_children().find(r => r.get_style_class_name().includes('tt-entry-row') && r.get_first_child().taskLabel.text === 'Edited chapter'); const btn = row.get_last_child().get_last_child(); btn.emit('clicked', btn); 'delete-clicked'" >/dev/null
 sleep 0.5
 check "delete entry dialog opens" "true" "$(ev "$IND._panel.overlay.dialogOpen")"
 capture delete-entry 1.0 || true
@@ -374,7 +389,7 @@ EVENTS="$(call_json GetEntries "'$PROJECT_ID'")"
 check "deleted entry is gone and the manual entry remains" "1:Manual review" \
     "$(python3 -c 'import json,sys; es=json.load(sys.stdin)["entries"]; print(str(len(es)) + ":" + es[0]["task_name"])' <<< "$EVENTS")"
 check "entries panel shows one row after delete" "1:Manual review" \
-    "$(ev "const page = $IND._panel._pages.get('timer'); const rows = page.entriesList.get_children(); rows.length + ':' + rows[0].get_children()[1].text")"
+    "$(ev "const page = $IND._panel._pages.get('timer'); const rows = page.entriesList.get_children().filter(r => r.get_style_class_name().includes('tt-entry-row')); rows.length + ':' + rows[0].get_first_child().taskLabel.text")"
 
 # Settings page renders and validates empty Client ID without network.
 ev "const p = $IND._panel; p.setTab('settings'); 'settings'" >/dev/null
@@ -388,6 +403,41 @@ check "empty client ID shows local validation" "true" \
 check "backup card hidden while disconnected" "false" \
     "$(ev "$IND._panel._pages.get('settings').backupCard.visible")"
 capture settings 1.0 || true
+
+ev "const page = $IND._panel._pages.get('settings'); page._onProviderClicked('google_drive'); 'google-provider'" >/dev/null
+sleep 0.6
+check "settings provider toggle selects Google Drive" "google_drive:true:false:true" \
+    "$(ev "const page = $IND._panel._pages.get('settings'); [page._cloudProvider, page.clientSecretRow.visible, page.backupCard.visible, !page.clientError.visible].join(':')")"
+capture settings-google 1.0 || true
+ev "const page = $IND._panel._pages.get('settings'); page._onProviderClicked('github'); 'github-provider'" >/dev/null
+sleep 0.5
+
+# Mode selector and countdown flow.
+check "default mode is Time Tracker" "time_tracker" \
+    "$(ev "$IND._snapshot.mode")"
+ev "const page = $IND._panel._pages.get('settings'); page._onModeClicked('timer'); 'timer-mode'" >/dev/null
+sleep 0.5
+check "Settings switches to Timer mode" "timer" \
+    "$(ev "$IND._snapshot.mode")"
+ev "const p = $IND._panel; p.setTab('timer'); 'countdown-page'" >/dev/null
+sleep 0.4
+check "Timer mode shows countdown setup" "true:false" \
+    "$(ev "const page = $IND._panel._pages.get('timer'); page.countdownSetupBox.visible + ':' + page.entriesPanel.visible")"
+ev "const page = $IND._panel._pages.get('timer'); page.countdownDurationEntry.text = '60'; page._onStartCountdownClicked(); 'start-countdown'" >/dev/null
+sleep 0.7
+check "Countdown running card and top-bar remaining time" "true:true" \
+    "$(ev "const page = $IND._panel._pages.get('timer'); page.countdownRunningBox.visible + ':' + $IND._timeLabel.visible")"
+check "Top bar counts down" "true" \
+    "$(ev "/^[0-9]{2,}:[0-9]{2}$/.test($IND._timeLabel.text)")"
+capture countdown-running 1.0 || true
+ev "const page = $IND._panel._pages.get('timer'); page._onCancelCountdownClicked(); 'cancel-countdown'" >/dev/null
+sleep 0.5
+check "Cancel returns to countdown setup" "true" \
+    "$(ev "$IND._panel._pages.get('timer').countdownSetupBox.visible")"
+ev "const p = $IND._panel; p.setTab('settings'); p._pages.get('settings')._onModeClicked('time_tracker'); 'tracking-mode'" >/dev/null
+sleep 0.5
+check "Settings switches back to Time Tracker" "time_tracker" \
+    "$(ev "$IND._snapshot.mode")"
 
 # Light theme parity check while the Timer tab is visible.
 ev "new imports.gi.Gio.Settings({schema_id: 'org.gnome.desktop.interface'}).set_string('color-scheme', 'default'); 'light'" >/dev/null

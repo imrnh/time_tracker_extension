@@ -44,7 +44,7 @@ export class ProjectsPage {
 
     _build() {
         // Left column: projects.
-        this.projectError = wrapLabel('', 'tt-error', 370);
+        this.projectError = wrapLabel('', 'tt-error', 0);
         this.projectError.hide();
 
         this.projectAddEntry = entryField({
@@ -90,7 +90,7 @@ export class ProjectsPage {
         this.typeTitle = label('Task Types', 'tt-section-title', {x_expand: true});
         ellipsize(this.typeTitle);
 
-        this.typeError = wrapLabel('', 'tt-error', 370);
+        this.typeError = wrapLabel('', 'tt-error', 0);
         this.typeError.hide();
 
         this.typeAddEntry = entryField({
@@ -181,7 +181,7 @@ export class ProjectsPage {
             this.projectList.add_child(wrapLabel(
                 'No projects yet. Create one above.',
                 'tt-empty tt-list-empty',
-                350
+                0
             ));
             return;
         }
@@ -271,7 +271,7 @@ export class ProjectsPage {
             this.typeList.add_child(wrapLabel(
                 'Select a project first.',
                 'tt-empty tt-list-empty',
-                350
+                0
             ));
             return;
         }
@@ -280,7 +280,7 @@ export class ProjectsPage {
             this.typeList.add_child(wrapLabel(
                 'No task types yet for this project.',
                 'tt-empty tt-list-empty',
-                350
+                0
             ));
             return;
         }

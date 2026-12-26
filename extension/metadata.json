@@ -1,7 +1,7 @@
 {
   "uuid": "gnome-shell-time-tracker@local",
   "name": "Time Tracker",
-  "description": "A compact time tracker in the top bar. Track tasks by project and task type, review reports, and back up to a private GitHub repository.",
+  "description": "A compact time tracker and countdown timer in the top bar. Track tasks, review 30-day history, and back up to GitHub or Google Drive.",
   "shell-version": ["50"],
-  "version": 1
+  "version": 2
 }

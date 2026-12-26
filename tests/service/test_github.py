@@ -286,35 +286,72 @@ class ApiAndRepoTransportTests(GitHubClientTestBase):
 
 
 class BackupTransportTests(GitHubClientTestBase):
-    def test_push_first_time_and_update_with_sha(self):
-        self.give_tokens()
-        state = {"sha": None, "puts": []}
+    NEW_DIR = "/contents/shell_time_tracker/usage_data/device"
 
-        def get_contents(_method, _url, _headers, _data):
+    def repo(self):
+        return {"owner": "octocat", "name": "data", "full_name": "octocat/data", "branch": "main"}
+
+    def test_push_monthly_file_first_time_and_update_with_sha(self):
+        self.give_tokens()
+        state = {"sha": None, "puts": [], "urls": []}
+
+        def get_contents(_method, url, _headers, _data):
+            state["urls"].append(url)
             if state["sha"]:
                 return 200, {"sha": state["sha"], "content": ""}
             return 404, {"message": "Not Found"}
 
-        def put_contents(_method, _url, _headers, data):
+        def put_contents(_method, url, _headers, data):
+            state["urls"].append(url)
             body = json.loads(data)
             state["puts"].append(body)
             return 201, {"content": {"sha": "new-sha"}, "commit": {"sha": "commit-1"}}
 
-        self.transport.add("GET", "/contents/data/devices/dev-1.json", get_contents)
-        self.transport.add("PUT", "/contents/data/devices/dev-1.json", put_contents)
-        repo = {"owner": "octocat", "name": "data", "full_name": "octocat/data", "branch": "main"}
-        doc = {"schema": 1, "device_id": "dev-1", "projects": [], "task_types": [], "entries": []}
+        path = f"{self.NEW_DIR}/dev-1_2026-12.json"
+        self.transport.add("GET", path, get_contents)
+        self.transport.add("PUT", path, put_contents)
+        doc = {
+            "schema": 1,
+            "device_id": "dev-1",
+            "month": "2026-12",
+            "projects": [],
+            "task_types": [],
+            "entries": [],
+        }
 
-        self.client.push_backup("cid", repo, "dev-1", doc)
+        self.client.push_backup("cid", self.repo(), "dev-1", doc)
         self.assertNotIn("sha", state["puts"][0])
         self.assertEqual(state["puts"][0]["branch"], "main")
         decoded = json.loads(base64.b64decode(state["puts"][0]["content"]).decode("utf-8"))
         self.assertEqual(decoded, doc)
         self.assertIn("Backup:", state["puts"][0]["message"])
+        self.assertTrue(all("shell_time_tracker/usage_data/device/dev-1_2026-12.json" in u for u in state["urls"]))
 
         state["sha"] = "old-sha"
-        self.client.push_backup("cid", repo, "dev-1", doc)
+        self.client.push_backup("cid", self.repo(), "dev-1", doc)
         self.assertEqual(state["puts"][1]["sha"], "old-sha")
+
+    def test_push_without_month_uses_generated_at_utc_month(self):
+        self.give_tokens()
+        paths = []
+
+        def put_contents(_method, url, _headers, _data):
+            paths.append(url)
+            return 201, {"commit": {"sha": "ok"}}
+
+        self.transport.add("GET", self.NEW_DIR, (404, {"message": "Not Found"}))
+        self.transport.add("PUT", self.NEW_DIR, put_contents)
+        doc = {
+            "schema": 1,
+            "device_id": "dev-1",
+            "generated_at": 1_767_225_600.0,  # 2026-01-01 00:00 UTC
+            "projects": [],
+            "task_types": [],
+            "entries": [],
+        }
+        self.client.push_backup("cid", self.repo(), "dev-1", doc)
+        self.assertEqual(len(paths), 1)
+        self.assertIn("dev-1_2026-01.json", paths[0])
 
     def test_push_retries_conflict_with_new_sha(self):
         self.give_tokens()
@@ -332,46 +369,89 @@ class BackupTransportTests(GitHubClientTestBase):
                 return 409, {"message": "sha does not match"}
             return 200, {"commit": {"sha": "ok"}}
 
-        self.transport.add("GET", "/contents/data/devices/dev-1.json", get_contents)
-        self.transport.add("PUT", "/contents/data/devices/dev-1.json", put_contents)
-        repo = {"owner": "octocat", "name": "data", "full_name": "octocat/data", "branch": "main"}
-        self.client.push_backup("cid", repo, "dev-1", {"schema": 1})
+        path = f"{self.NEW_DIR}/dev-1_2026-12.json"
+        self.transport.add("GET", path, get_contents)
+        self.transport.add("PUT", path, put_contents)
+        self.client.push_backup("cid", self.repo(), "dev-1", {"schema": 1, "month": "2026-12"})
         self.assertEqual(state["shas_used"], ["sha-a", "sha-b"])
         self.assertEqual(state["puts"], 2)
 
-    def test_pull_remote_docs_skips_own_device(self):
+    def test_pull_monthly_docs_skips_own_device_and_filters_months(self):
         self.give_tokens()
-        remote_doc = {"schema": 1, "device_id": "dev-2", "projects": [{"id": "p2"}], "task_types": [], "entries": []}
-        own_doc = {"schema": 1, "device_id": "dev-1", "projects": [], "task_types": [], "entries": []}
+        docs = {
+            "dev-1_2026-12.json": {"schema": 1, "device_id": "dev-1", "month": "2026-12", "entries": []},
+            "dev-2_2026-12.json": {"schema": 1, "device_id": "dev-2", "month": "2026-12", "entries": [{"id": "dec"}]},
+            "dev-2_2026-11.json": {"schema": 1, "device_id": "dev-2", "month": "2026-11", "entries": [{"id": "nov"}]},
+        }
         listing = [
-            {"name": "dev-1.json", "path": "data/devices/dev-1.json", "type": "file"},
-            {"name": "dev-2.json", "path": "data/devices/dev-2.json", "type": "file"},
-            {"name": "notes.txt", "path": "data/devices/notes.txt", "type": "file"},
+            {"name": name, "path": f"shell_time_tracker/usage_data/device/{name}", "type": "file"}
+            for name in docs
+        ] + [
+            {"name": "notes.txt", "path": "shell_time_tracker/usage_data/device/notes.txt", "type": "file"},
         ]
 
-        def list_handler(_method, _url, _headers, _data):
-            return 200, listing
-
-        def file_handler(_method, url, _headers, _data):
-            doc = own_doc if "dev-1.json" in url else remote_doc
+        self.transport.add("GET", f"{self.NEW_DIR}?ref=main", (200, listing))
+        for name, doc in docs.items():
             content = base64.b64encode(json.dumps(doc).encode()).decode()
-            return 200, {"content": content + "\n", "sha": "x"}
+            self.transport.add("GET", f"{self.NEW_DIR}/{name}", (200, {"content": content}))
+        self.transport.add("GET", "/contents/data/devices", (404, {"message": "Not Found"}))
 
-        self.transport.add("GET", "/contents/data/devices?ref=main", list_handler)
-        self.transport.add("GET", "/contents/data/devices/dev-1.json", file_handler)
-        self.transport.add("GET", "/contents/data/devices/dev-2.json", file_handler)
-        repo = {"owner": "octocat", "name": "data", "full_name": "octocat/data", "branch": "main"}
-
-        docs = self.client.pull_remote_docs("cid", repo, "dev-1")
-        self.assertEqual([d["device_id"] for d in docs], ["dev-2"])
-        self.assertFalse(any("dev-1.json" in c["url"] for c in self.transport.calls), "own device file should not be downloaded")
+        got = self.client.pull_remote_docs("cid", self.repo(), "dev-1")
+        self.assertEqual(sorted(d["entries"][0]["id"] for d in got), ["dec", "nov"])
+        self.assertTrue(all(d["device_id"] == "dev-2" for d in got))
+        self.assertFalse(any("dev-1_2026-12.json" in c["url"] for c in self.transport.calls))
         self.assertFalse(any("notes.txt" in c["url"] for c in self.transport.calls))
 
-        # Missing data directory means no documents yet.
-        transport2 = FakeTransport()
-        transport2.add("GET", "/contents/data/devices", (404, {"message": "Not Found"}))
-        self.client.transport = transport2
-        self.assertEqual(self.client.pull_remote_docs("cid", repo, "dev-1"), [])
+        only_dec = self.client.pull_remote_docs("cid", self.repo(), "dev-1", months=["2026-12"])
+        self.assertEqual([d["entries"][0]["id"] for d in only_dec], ["dec"])
+
+    def test_pull_migrates_legacy_data_devices_backups(self):
+        self.give_tokens()
+        legacy = {
+            "schema": 1,
+            "device_id": "dev-2",
+            "generated_at": 1_766_000_000.0,
+            "projects": [{"id": "p1", "name": "P", "created_at": 1.0, "updated_at": 1.0, "deleted": False}],
+            "task_types": [{"id": "t1", "project_id": "p1", "name": "T", "created_at": 1.0, "updated_at": 1.0, "deleted": False}],
+            "entries": [
+                {"id": "nov", "project_id": "p1", "task_type_id": "t1", "task_name": "Nov",
+                 "start_ts": 1_764_000_000.0, "end_ts": 1_764_000_600.0, "updated_at": 1.0, "deleted": False},
+                {"id": "dec", "project_id": "p1", "task_type_id": "t1", "task_name": "Dec",
+                 "start_ts": 1_766_800_000.0, "end_ts": 1_766_800_600.0, "updated_at": 1.0, "deleted": False},
+            ],
+        }
+        # 1_764_000_000 = 2025-11-24, 1_766_800_000 = 2025-12-26 UTC
+        content = base64.b64encode(json.dumps(legacy).encode()).decode()
+        puts = {}
+
+        def put_handler(_method, url, _headers, data):
+            name = url.split("/")[-1].split("?")[0]
+            body = json.loads(data)
+            puts[name] = json.loads(base64.b64decode(body["content"]).decode())
+            return 201, {"commit": {"sha": name}}
+
+        self.transport.add("GET", f"{self.NEW_DIR}?ref=main", (404, {"message": "Not Found"}))
+        self.transport.add("GET", "/contents/data/devices?ref=main", (200, [
+            {"name": "dev-2.json", "path": "data/devices/dev-2.json", "type": "file"},
+        ]))
+        self.transport.add("GET", "/contents/data/devices/dev-2.json", (200, {"content": content}))
+        self.transport.add("PUT", self.NEW_DIR, put_handler)
+
+        got = self.client.pull_remote_docs("cid", self.repo(), "dev-1")
+        self.assertEqual(sorted(puts), ["dev-2_2025-11.json", "dev-2_2025-12.json"])
+        self.assertEqual([e["id"] for e in puts["dev-2_2025-11.json"]["entries"]], ["nov"])
+        self.assertEqual([e["id"] for e in puts["dev-2_2025-12.json"]["entries"]], ["dec"])
+        self.assertEqual(puts["dev-2_2025-12.json"]["projects"][0]["name"], "P")
+        self.assertEqual(sorted(d["month"] for d in got), ["2025-11", "2025-12"])
+        # The legacy file is copied, not deleted or overwritten.
+        self.assertFalse(any(c["method"] == "DELETE" for c in self.transport.calls))
+        self.assertFalse(any("/contents/data/devices/dev-2.json" in c["url"] and c["method"] != "GET" for c in self.transport.calls))
+
+    def test_missing_backup_directories_return_no_documents(self):
+        self.give_tokens()
+        self.transport.add("GET", f"{self.NEW_DIR}?ref=main", (404, {"message": "Not Found"}))
+        self.transport.add("GET", "/contents/data/devices?ref=main", (404, {"message": "Not Found"}))
+        self.assertEqual(self.client.pull_remote_docs("cid", self.repo(), "dev-1"), [])
 
 
 if __name__ == "__main__":

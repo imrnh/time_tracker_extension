@@ -205,6 +205,82 @@ class TimerAndEntryTests(StoreTestBase):
         self.assertEqual(report["by_type"][0]["task_type_name"], "OldType")
 
 
+class GetEntriesWindowTests(StoreTestBase):
+    def setUp(self):
+        super().setUp()
+        self.p1, self.t1 = self.add_project_with_type("Thesis", "Writing")
+        self.p2, self.t2 = self.add_project_with_type("Work", "Meetings")
+        # Today is 2026-12-20 UTC, so the cutoff (local midnight 29 days
+        # before today) is 2026-11-21 00:00 UTC.
+        self.cutoff = stamp(2026, 11, 21)
+
+    def add(self, task, p, t, start, end):
+        return self.store.add_manual_entry(task, p["id"], t["id"], start, end)
+
+    def test_empty_project_id_returns_all_projects_newest_first(self):
+        self.add("Older", self.p1, self.t1, self.cutoff + 100, self.cutoff + 200)
+        self.add("Newer", self.p2, self.t2, self.now[0] - 200, self.now[0] - 100)
+        entries = self.store.get_entries("")
+        self.assertEqual([e["task_name"] for e in entries], ["Newer", "Older"])
+        self.assertEqual({e["project_id"] for e in entries}, {self.p1["id"], self.p2["id"]})
+
+    def test_exact_30_day_boundary(self):
+        # Starting exactly at local midnight 29 days ago is inside the window.
+        self.add("At cutoff", self.p1, self.t1, self.cutoff, self.cutoff + 60)
+        # Starting one second earlier is outside, even though it ends inside.
+        self.add("Too early", self.p1, self.t1, self.cutoff - 1, self.cutoff + 59)
+        self.add("Today", self.p1, self.t1, self.now[0] - 60, self.now[0] - 10)
+        entries = self.store.get_entries("")
+        self.assertEqual([e["task_name"] for e in entries], ["Today", "At cutoff"])
+
+    def test_older_entries_are_excluded_in_both_modes(self):
+        self.add("Recent", self.p1, self.t1, self.now[0] - 100, self.now[0] - 50)
+        self.add("Ancient", self.p1, self.t1, stamp(2026, 11, 20, 23), stamp(2026, 11, 21, 0, 30))
+        self.assertEqual([e["task_name"] for e in self.store.get_entries(self.p1["id"])], ["Recent"])
+        self.assertEqual([e["task_name"] for e in self.store.get_entries("")], ["Recent"])
+
+    def test_project_filter_and_archived_projects(self):
+        self.add("P1", self.p1, self.t1, self.now[0] - 300, self.now[0] - 200)
+        self.add("P2", self.p2, self.t2, self.now[0] - 100, self.now[0] - 50)
+        self.store.delete_project(self.p2["id"])
+        self.assertEqual([e["task_name"] for e in self.store.get_entries(self.p1["id"])], ["P1"])
+        archived = self.store.get_entries(self.p2["id"])
+        self.assertEqual([e["task_name"] for e in archived], ["P2"])
+        self.assertEqual(archived[0]["project_name"], "Work")
+        self.assertEqual(len(self.store.get_entries("")), 2)
+
+    def test_future_entries_are_excluded(self):
+        self.add("Now", self.p1, self.t1, self.now[0] - 100, self.now[0] - 50)
+        with self.store.lock:
+            self.store.state["entries"].append({
+                "id": "future-entry",
+                "project_id": self.p1["id"],
+                "task_type_id": self.t1["id"],
+                "task_name": "Future",
+                "start_ts": self.now[0] + 3600,
+                "end_ts": self.now[0] + 7200,
+                "source": "manual",
+                "created_at": self.now[0],
+                "updated_at": self.now[0],
+                "deleted": False,
+            })
+        self.assertEqual([e["task_name"] for e in self.store.get_entries("")], ["Now"])
+
+    def test_cutoff_uses_store_timezone(self):
+        ny = ZoneInfo("America/New_York")
+        with tempfile.TemporaryDirectory() as tmp:
+            now = stamp(2026, 12, 20, 12)  # Dec 20 07:00 EST
+            store = Store(tmp, tz=ny, clock=lambda: now)
+            p = store.add_project("TZ")
+            t = store.add_task_type(p["id"], "Test")
+            # Local midnight 29 days before Dec 20 EST is Nov 21 00:00 EST
+            # = Nov 21 05:00 UTC.
+            store.add_manual_entry("In", p["id"], t["id"], stamp(2026, 11, 21, 5), stamp(2026, 11, 21, 6))
+            store.add_manual_entry("Out", p["id"], t["id"], stamp(2026, 11, 21, 4, 59, 59), stamp(2026, 11, 21, 5, 59, 59))
+            names = [e["task_name"] for e in store.get_entries("")]
+            self.assertEqual(names, ["In"])
+
+
 class ReportTests(StoreTestBase):
     def setUp(self):
         super().setUp()
@@ -266,30 +342,63 @@ class ReportTests(StoreTestBase):
         self.assertEqual(report["by_project"][0]["seconds"], 3)
         self.assertEqual(report["total_seconds"], 3)
 
-    def test_week_starts_monday_and_clips_sessions(self):
+    def test_week_defaults_to_saturday_and_can_change_start_day(self):
         # Sunday Dec 13 23:00 -> Monday Dec 14 01:00: one hour in each week.
         self.add("Late", self.p1, self.t1, stamp(2026, 12, 13, 23), stamp(2026, 12, 14, 1))
         # Wednesday Dec 16 09:00 -> 10:00
         self.add("Midweek", self.p1, self.t1b, stamp(2026, 12, 16, 9), stamp(2026, 12, 16, 10))
-        # Sunday Dec 20 11:00 -> 12:00 (today)
+        # Sunday Dec 20 11:00 -> 12:00 (today, a Sunday)
         self.add("Today", self.p2, self.t2, stamp(2026, 12, 20, 11), stamp(2026, 12, 20, 12))
+        original_entry_ids = [e["id"] for e in self.store.state["entries"]]
 
+        # Default is Saturday: Sunday Dec 20 belongs to Sat Dec 19 - Fri Dec 25.
+        self.assertEqual(self.store.state["week_start"], "saturday")
         this_week = self.store.compute_report("week", 0)
-        self.assertEqual(this_week["label"], "Dec 14 \u2013 Dec 20, 2026")
-        self.assertEqual(this_week["range_start"], stamp(2026, 12, 14))
-        self.assertEqual(this_week["range_end"], stamp(2026, 12, 21))
-        self.assertEqual(this_week["total_seconds"], 3600 + 3600 + 3600)
-        types = {(r["project_name"], r["task_type_name"]): r["seconds"] for r in this_week["by_type"]}
+        self.assertEqual(this_week["label"], "Dec 19 \u2013 Dec 25, 2026")
+        self.assertEqual(this_week["range_start"], stamp(2026, 12, 19))
+        self.assertEqual(this_week["range_end"], stamp(2026, 12, 26))
+        self.assertEqual(this_week["total_seconds"], 3600)
+
+        last_week = self.store.compute_report("week", -1)
+        self.assertEqual(last_week["label"], "Dec 12 \u2013 Dec 18, 2026")
+        self.assertEqual(last_week["range_start"], stamp(2026, 12, 12))
+        self.assertEqual(last_week["total_seconds"], 3600 * 3)
+        next_week = self.store.compute_report("week", 1)
+        self.assertEqual(next_week["label"], "Dec 26, 2026 \u2013 Jan 1, 2027")
+        self.assertEqual(next_week["total_seconds"], 0)
+
+        # Changing the week start only changes weekly grouping, never entries.
+        self.assertEqual(self.store.set_week_start("monday"), "monday")
+        self.assertEqual([e["id"] for e in self.store.state["entries"]], original_entry_ids)
+        monday_week = self.store.compute_report("week", 0)
+        self.assertEqual(monday_week["label"], "Dec 14 \u2013 Dec 20, 2026")
+        self.assertEqual(monday_week["range_start"], stamp(2026, 12, 14))
+        self.assertEqual(monday_week["range_end"], stamp(2026, 12, 21))
+        self.assertEqual(monday_week["total_seconds"], 3600 * 3)
+        types = {(r["project_name"], r["task_type_name"]): r["seconds"] for r in monday_week["by_type"]}
         self.assertEqual(types[("Thesis", "Writing")], 3600)
         self.assertEqual(types[("Thesis", "Research")], 3600)
         self.assertEqual(types[("Work", "Meetings")], 3600)
+        last_monday = self.store.compute_report("week", -1)
+        self.assertEqual(last_monday["label"], "Dec 7 \u2013 Dec 13, 2026")
+        self.assertEqual(last_monday["total_seconds"], 3600)
+        next_monday = self.store.compute_report("week", 1)
+        self.assertEqual(next_monday["label"], "Dec 21 \u2013 Dec 27, 2026")
+        self.assertEqual(next_monday["total_seconds"], 0)
 
-        last_week = self.store.compute_report("week", -1)
-        self.assertEqual(last_week["label"], "Dec 7 \u2013 Dec 13, 2026")
-        self.assertEqual(last_week["total_seconds"], 3600)
-        next_week = self.store.compute_report("week", 1)
-        self.assertEqual(next_week["label"], "Dec 21 \u2013 Dec 27, 2026")
-        self.assertEqual(next_week["total_seconds"], 0)
+        # Any weekday is accepted (case-insensitive / common abbreviation).
+        self.assertEqual(self.store.set_week_start("SUN"), "sunday")
+        sunday_week = self.store.compute_report("week", 0)
+        self.assertEqual(sunday_week["label"], "Dec 20 \u2013 Dec 26, 2026")
+        self.assertEqual(sunday_week["range_start"], stamp(2026, 12, 20))
+        self.assertEqual(sunday_week["total_seconds"], 3600)
+        with self.assertRaises(StoreError):
+            self.store.set_week_start("funday")
+        self.assertEqual(self.store.state["week_start"], "sunday")
+
+        # Setting persists across restart.
+        restarted = Store(self.tmp.name, tz=UTC, clock=lambda: self.now[0])
+        self.assertEqual(restarted.state["week_start"], "sunday")
 
     def test_month_year_and_cross_year_week_labels(self):
         # Nov 30 23:30 -> Dec 1 00:30: 30 min in each month.
@@ -318,7 +427,8 @@ class ReportTests(StoreTestBase):
         old_now = self.now[0]
         self.now[0] = stamp(2026, 1, 1, 12)
         week = self.store.compute_report("week", 0)
-        self.assertEqual(week["label"], "Dec 29, 2025 \u2013 Jan 4, 2026")
+        # Default Saturday start: Sunday Jan 1 is in Sat Dec 27 - Fri Jan 2.
+        self.assertEqual(week["label"], "Dec 27, 2025 \u2013 Jan 2, 2026")
         self.now[0] = old_now
 
         with self.assertRaisesRegex(StoreError, "Invalid dashboard period"):
@@ -339,8 +449,12 @@ class ReportTests(StoreTestBase):
             yesterday = store.compute_report("day", -1)
             self.assertEqual(yesterday["total_seconds"], 30 * 60)
             week = store.compute_report("week", 0)
-            self.assertEqual(week["range_start"], datetime(2026, 12, 14, tzinfo=ny).timestamp())
-            self.assertEqual(week["range_end"], datetime(2026, 12, 21, tzinfo=ny).timestamp())
+            self.assertEqual(week["range_start"], datetime(2026, 12, 19, tzinfo=ny).timestamp())
+            self.assertEqual(week["range_end"], datetime(2026, 12, 26, tzinfo=ny).timestamp())
+            store.set_week_start("monday")
+            monday_week = store.compute_report("week", 0)
+            self.assertEqual(monday_week["range_start"], datetime(2026, 12, 14, tzinfo=ny).timestamp())
+            self.assertEqual(monday_week["range_end"], datetime(2026, 12, 21, tzinfo=ny).timestamp())
 
     def test_local_tz_helper_reads_tz_env(self):
         old = os.environ.get("TZ")
@@ -352,6 +466,177 @@ class ReportTests(StoreTestBase):
                 os.environ.pop("TZ", None)
             else:
                 os.environ["TZ"] = old
+
+
+class ModeAndCountdownTests(StoreTestBase):
+    def test_default_state_and_old_data_loading(self):
+        # Fresh store has defaults.
+        self.assertEqual(self.store.state["mode"], "time_tracker")
+        self.assertIsNone(self.store.state["countdown"])
+
+        # Old data file without mode/countdown keys loads with defaults.
+        old_data = {
+            "schema": 1,
+            "device_id": "old-device",
+            "projects": [],
+            "task_types": [],
+            "entries": [],
+            "active": None,
+            "cloud_provider": "github",
+            "github": {"client_id": "", "login": "", "repo": None},
+            "google_drive": {"client_id": "", "login": "", "repo": None},
+            "sync_pending": False,
+            "last_sync_ts": 0.0,
+            "last_sync_error": "",
+            "extension_enabled_attempted": False,
+        }
+        import json
+        with open(os.path.join(self.tmp.name, "data.json"), "w") as f:
+            json.dump(old_data, f)
+        store = Store(self.tmp.name, tz=UTC, clock=lambda: self.now[0])
+        self.assertEqual(store.state["mode"], "time_tracker")
+        self.assertIsNone(store.state["countdown"])
+
+    def test_malformed_mode_and_countdown_are_reset(self):
+        import json
+        # Malformed mode.
+        bad_mode = dict(self.store.state)
+        bad_mode["mode"] = "invalid_mode"
+        with open(os.path.join(self.tmp.name, "data.json"), "w") as f:
+            json.dump(bad_mode, f)
+        store = Store(self.tmp.name, tz=UTC, clock=lambda: self.now[0])
+        self.assertEqual(store.state["mode"], "time_tracker")
+
+        # Malformed countdown (not a dict).
+        bad_cd = dict(store.state)
+        bad_cd["countdown"] = "not-a-dict"
+        with open(os.path.join(self.tmp.name, "data.json"), "w") as f:
+            json.dump(bad_cd, f)
+        store = Store(self.tmp.name, tz=UTC, clock=lambda: self.now[0])
+        self.assertIsNone(store.state["countdown"])
+
+        # Malformed countdown (missing/invalid fields).
+        bad_cd2 = dict(store.state)
+        bad_cd2["countdown"] = {"duration_ts": "x", "started_ts": 0, "end_ts": -1}
+        with open(os.path.join(self.tmp.name, "data.json"), "w") as f:
+            json.dump(bad_cd2, f)
+        store = Store(self.tmp.name, tz=UTC, clock=lambda: self.now[0])
+        self.assertIsNone(store.state["countdown"])
+
+    def test_set_mode_guards(self):
+        # Valid mode switch when idle.
+        self.store.set_mode("timer")
+        self.assertEqual(self.store.state["mode"], "timer")
+        self.store.set_mode("time_tracker")
+        self.assertEqual(self.store.state["mode"], "time_tracker")
+
+        # Invalid mode.
+        with self.assertRaisesRegex(StoreError, "Invalid mode"):
+            self.store.set_mode("bogus")
+
+        # Guard: active timer running.
+        p, t = self.add_project_with_type()
+        self.store.start_timer("Task", p["id"], t["id"], 0)
+        with self.assertRaisesRegex(StoreError, "Stop the running timer before switching modes"):
+            self.store.set_mode("timer")
+        self.store.stop_timer()
+
+        # Guard: countdown running.
+        self.store.start_countdown(60)
+        with self.assertRaisesRegex(StoreError, "Stop the running timer before switching modes"):
+            self.store.set_mode("timer")
+        self.store.cancel_countdown()
+
+    def test_countdown_start_cancel(self):
+        now = self.now[0]
+        cd = self.store.start_countdown(300)
+        self.assertEqual(cd["duration_ts"], 300)
+        self.assertEqual(cd["started_ts"], now)
+        self.assertEqual(cd["end_ts"], now + 300)
+        self.assertEqual(self.store.get_countdown(), cd)
+
+        # Cannot start another while one exists.
+        with self.assertRaisesRegex(StoreError, "already running"):
+            self.store.start_countdown(60)
+
+        # Cannot start while active timer runs.
+        p, t = self.add_project_with_type()
+        self.store.cancel_countdown()
+        self.store.start_timer("Task", p["id"], t["id"], 0)
+        with self.assertRaisesRegex(StoreError, "Stop the running timer"):
+            self.store.start_countdown(60)
+        self.store.stop_timer()
+
+        # Cancel clears it.
+        self.store.start_countdown(300)
+        self.store.cancel_countdown()
+        self.assertIsNone(self.store.get_countdown())
+        # Cancel when none exists is a no-op.
+        self.store.cancel_countdown()
+
+    def test_countdown_does_not_create_entries(self):
+        p, t = self.add_project_with_type()
+        self.store.start_countdown(300)
+        self.assertEqual(self.store.get_entries(""), [])
+        report = self.store.compute_report("day", 0)
+        self.assertEqual(report["total_seconds"], 0)
+        self.store.cancel_countdown()
+
+    def test_countdown_expiration_at_exact_end(self):
+        now = self.now[0]
+        self.store.start_countdown(100)
+        # Not yet expired.
+        self.assertFalse(self.store.expire_countdown())
+        self.assertIsNotNone(self.store.get_countdown())
+
+        # Advance to exactly end_ts.
+        self.now[0] = now + 100
+        self.assertTrue(self.store.expire_countdown())
+        self.assertIsNone(self.store.get_countdown())
+
+        # Already expired: returns False.
+        self.assertFalse(self.store.expire_countdown())
+
+        # Expire when no countdown: returns False.
+        self.assertFalse(self.store.expire_countdown())
+
+    def test_countdown_validation(self):
+        with self.assertRaisesRegex(StoreError, "not valid"):
+            self.store.start_countdown(float("nan"))
+        with self.assertRaisesRegex(StoreError, "not valid"):
+            self.store.start_countdown(float("inf"))
+        with self.assertRaisesRegex(StoreError, "not valid"):
+            self.store.start_countdown("abc")
+        with self.assertRaisesRegex(StoreError, "positive"):
+            self.store.start_countdown(0)
+        with self.assertRaisesRegex(StoreError, "positive"):
+            self.store.start_countdown(-10)
+        with self.assertRaisesRegex(StoreError, "7 days"):
+            self.store.start_countdown(7 * 24 * 60 * 60 + 1)
+        # Max is allowed.
+        cd = self.store.start_countdown(7 * 24 * 60 * 60)
+        self.assertEqual(cd["duration_ts"], 7 * 24 * 60 * 60)
+
+    def test_mode_and_countdown_persistence(self):
+        self.store.set_mode("timer")
+        cd = self.store.start_countdown(300)
+
+        # Restart: state survives.
+        restarted = Store(self.tmp.name, tz=UTC, clock=lambda: self.now[0])
+        self.assertEqual(restarted.state["mode"], "timer")
+        self.assertEqual(restarted.get_countdown(), cd)
+
+        # Cancel persists.
+        restarted.cancel_countdown()
+        restarted2 = Store(self.tmp.name, tz=UTC, clock=lambda: self.now[0])
+        self.assertIsNone(restarted2.get_countdown())
+
+    def test_export_backup_excludes_countdown(self):
+        self.store.start_countdown(300)
+        exported = self.store.export_backup()
+        self.assertNotIn("countdown", exported)
+        self.assertNotIn("mode", exported)
+        self.assertNotIn("active", exported)
 
 
 class BackupMergeTests(StoreTestBase):
@@ -435,6 +720,116 @@ class BackupMergeTests(StoreTestBase):
         project = next(x for x in self.store.state["projects"] if x["id"] == p["id"])
         self.assertEqual(project["name"], "Thesis")
 
+
+
+class MonthlyBackupAndAggregationTests(StoreTestBase):
+    def test_export_backup_docs_splits_by_utc_month(self):
+        p, t = self.add_project_with_type()
+        # 2026-11-30 23:30 UTC -> 2026-12-01 00:30 UTC: belongs to November.
+        self.store.add_manual_entry(
+            "Month edge", p["id"], t["id"],
+            stamp(2026, 11, 30, 23, 30), stamp(2026, 12, 1, 0, 30),
+        )
+        self.store.add_manual_entry(
+            "December", p["id"], t["id"],
+            stamp(2026, 12, 5, 9), stamp(2026, 12, 5, 10),
+        )
+        docs = self.store.export_backup_docs()
+        self.assertEqual(sorted(docs), ["2026-11", "2026-12"])
+        self.assertEqual([e["task_name"] for e in docs["2026-11"]["entries"]], ["Month edge"])
+        self.assertEqual([e["task_name"] for e in docs["2026-12"]["entries"]], ["December"])
+        for month, doc in docs.items():
+            self.assertEqual(doc["month"], month)
+            self.assertEqual(doc["device_id"], self.store.state["device_id"])
+            self.assertEqual(len(doc["projects"]), 1)
+            self.assertEqual(len(doc["task_types"]), 1)
+            self.assertNotIn("active", doc)
+            self.assertNotIn("sync_pending", doc)
+
+        self.assertEqual(
+            [e["task_name"] for e in self.store.export_backup("2026-11")["entries"]],
+            ["Month edge"],
+        )
+        self.assertEqual(self.store.export_backup()["month"], "2026-12")
+        self.assertEqual(
+            [e["task_name"] for e in self.store.export_backup()["entries"]],
+            ["December"],
+        )
+
+        # An empty current UTC month is still exported so setting changes sync.
+        with tempfile.TemporaryDirectory() as tmp:
+            empty = Store(tmp, tz=UTC, clock=lambda: self.now[0])
+            empty_docs = empty.export_backup_docs()
+            self.assertEqual(list(empty_docs), ["2026-12"])
+            self.assertEqual(empty_docs["2026-12"]["entries"], [])
+
+    def test_month_grouping_uses_utc_not_local_timezone(self):
+        ny = ZoneInfo("America/New_York")
+        with tempfile.TemporaryDirectory() as tmp:
+            now = stamp(2026, 12, 20, 12)
+            store = Store(tmp, tz=ny, clock=lambda: now)
+            p = store.add_project("TZ")
+            t = store.add_task_type(p["id"], "Test")
+            # 2026-12-01 03:00 UTC is 2026-11-30 22:00 in New York.
+            store.add_manual_entry(
+                "UTC December", p["id"], t["id"],
+                stamp(2026, 12, 1, 3), stamp(2026, 12, 1, 4),
+            )
+            docs = store.export_backup_docs()
+            self.assertIn("2026-12", docs)
+            self.assertNotIn("2026-11", docs)
+            self.assertEqual(docs["2026-12"]["entries"][0]["task_name"], "UTC December")
+
+    def test_dashboard_month_keys_cover_period_in_utc(self):
+        self.assertEqual(self.store.dashboard_month_keys("day", 0), ["2026-12"])
+        self.assertEqual(self.store.dashboard_month_keys("month", 0), ["2026-12"])
+        self.assertEqual(
+            self.store.dashboard_month_keys("year", 0),
+            [f"2026-{month:02d}" for month in range(1, 13)],
+        )
+
+    def test_compute_report_combines_all_device_docs_without_double_counting(self):
+        p, t = self.add_project_with_type()
+        now = self.now[0]
+        local = self.store.add_manual_entry(
+            "Local", p["id"], t["id"], now - 3 * 3600, now - 2 * 3600
+        )
+        remote_doc = {
+            "schema": 1,
+            "device_id": "other-device",
+            "month": "2026-12",
+            "projects": [
+                dict(p),
+                {"id": "rp", "name": "Remote", "created_at": now, "updated_at": now, "deleted": False},
+            ],
+            "task_types": [
+                dict(t),
+                {"id": "rt", "project_id": "rp", "name": "Remote Type",
+                 "created_at": now, "updated_at": now, "deleted": False},
+            ],
+            "entries": [
+                # Same record id as local must be counted once (tie keeps local).
+                dict(local),
+                # Another device's tracked time.
+                {"id": "re", "project_id": "rp", "task_type_id": "rt",
+                 "task_name": "Remote task", "start_ts": now - 2 * 3600,
+                 "end_ts": now - 3600, "source": "timer",
+                 "created_at": now, "updated_at": now, "deleted": False},
+            ],
+        }
+        report = self.store.compute_report("day", 0, extra_docs=[remote_doc])
+        self.assertEqual(report["total_seconds"], 2 * 3600)
+        self.assertEqual(
+            {row["name"]: row["seconds"] for row in report["by_project"]},
+            {"Thesis": 3600, "Remote": 3600},
+        )
+        self.assertEqual(
+            {(row["project_name"], row["task_type_name"]): row["seconds"] for row in report["by_type"]},
+            {("Thesis", "Writing"): 3600, ("Remote", "Remote Type"): 3600},
+        )
+        # Local-only report remains only local data.
+        local_report = self.store.compute_report("day", 0)
+        self.assertEqual(local_report["total_seconds"], 3600)
 
 if __name__ == "__main__":
     unittest.main()

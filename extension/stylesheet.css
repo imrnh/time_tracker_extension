@@ -32,8 +32,8 @@
 }
 
 .tt-root {
-    width: 900px;
-    height: 640px;
+    width: 740px;
+    height: 530px;
     color: rgba(255, 255, 255, 0.92);
 }
 
@@ -42,51 +42,53 @@
 }
 
 .tt-shell {
-    padding: 14px 16px 8px 16px;
-    spacing: 10px;
+    padding: 10px 12px 6px 12px;
+    spacing: 8px;
 }
 
 /* ---------- Tab bar ---------- */
 .tt-tabbar {
-    spacing: 8px;
+    spacing: 3px;
 }
 
+/* Small, borderless menu items rather than a row of boxed tabs. */
 .tt-tab {
-    padding: 8px 15px;
-    border-radius: 10px;
-    border: 1px solid transparent;
+    padding: 5px 8px;
+    border: none;
+    border-radius: 6px;
     background-color: transparent;
     color: inherit;
-    min-height: 18px;
+    min-height: 0;
 }
 
 .tt-dark .tt-tab {
-    background-color: rgba(255, 255, 255, 0.06);
-    border-color: rgba(255, 255, 255, 0.10);
-    color: rgba(255, 255, 255, 0.88);
+    background-color: transparent;
+    color: rgba(255, 255, 255, 0.62);
 }
 
 .tt-dark .tt-tab:hover {
-    background-color: rgba(255, 255, 255, 0.12);
+    background-color: rgba(255, 255, 255, 0.08);
+    color: rgba(255, 255, 255, 0.92);
 }
 
 .tt-light .tt-tab {
-    background-color: rgba(0, 0, 0, 0.045);
-    border-color: rgba(0, 0, 0, 0.10);
-    color: rgba(0, 0, 0, 0.80);
+    background-color: transparent;
+    color: rgba(0, 0, 0, 0.58);
 }
 
 .tt-light .tt-tab:hover {
-    background-color: rgba(0, 0, 0, 0.09);
+    background-color: rgba(0, 0, 0, 0.06);
+    color: rgba(0, 0, 0, 0.88);
 }
 
 .tt-tab-label {
-    font-size: 13px;
-    font-weight: 600;
+    font-size: 12px;
+    font-weight: 500;
 }
 
 .tt-tab.tt-active {
-    border-color: transparent;
+    background-color: transparent;
+    border: none;
 }
 
 .tt-tab.tt-active .tt-tab-label {
@@ -172,8 +174,8 @@
 
 /* ---------- Shared surfaces and text ---------- */
 .tt-card {
-    padding: 16px;
-    border-radius: 14px;
+    padding: 10px;
+    border-radius: 12px;
     spacing: 0;
 }
 
@@ -306,11 +308,32 @@
 }
 
 .tt-page {
-    spacing: 10px;
+    spacing: 8px;
 }
 
 .tt-form {
-    spacing: 9px;
+    spacing: 7px;
+}
+
+/* ---------- Timer page spacing ---------- */
+.tt-timer-page {
+    spacing: 10px;
+}
+
+.tt-timer-form {
+    spacing: 8px;
+}
+
+.tt-timer-controls-row {
+    spacing: 8px;
+}
+
+.tt-timer-history-divider {
+    margin-top: 8px;
+}
+
+.tt-timer-history-title {
+    margin-top: 4px;
 }
 
 /* ---------- Fields, dropdowns ---------- */
@@ -560,7 +583,7 @@
 }
 
 .tt-startfrom-btn {
-    min-width: 168px;
+    min-width: 150px;
 }
 
 .tt-dark .tt-startfrom-btn {
@@ -612,6 +635,18 @@
 .tt-period-label {
     font-size: 12px;
     font-weight: 600;
+}
+
+/* ---------- Countdown timer ---------- */
+.tt-page-countdown {
+    spacing: 10px;
+}
+
+.tt-countdown-time {
+    font-size: 36px;
+    font-weight: 700;
+    min-width: 150px;
+    text-align: center;
 }
 
 /* ---------- Running timer ---------- */
@@ -690,7 +725,7 @@
 }
 
 .tt-entry-row {
-    padding: 7px 10px;
+    padding: 0;
 }
 
 .tt-dark .tt-entry-row {
@@ -701,12 +736,53 @@
     border-top: 1px solid rgba(0, 0, 0, 0.07);
 }
 
-.tt-dark .tt-entry-row:hover {
+/* Clickable main cell of a history row (edit/delete are sibling buttons). */
+.tt-entry-main {
+    padding: 7px 0 7px 10px;
+    border: none;
+    border-radius: 0;
+    background-color: transparent;
+    color: inherit;
+}
+
+.tt-dark .tt-entry-main:hover {
     background-color: rgba(255, 255, 255, 0.055);
 }
 
-.tt-light .tt-entry-row:hover {
+.tt-light .tt-entry-main:hover {
     background-color: rgba(0, 0, 0, 0.04);
+}
+
+.tt-dark .tt-entry-main:focus {
+    background-color: rgba(255, 255, 255, 0.10);
+}
+
+.tt-light .tt-entry-main:focus {
+    background-color: rgba(0, 0, 0, 0.07);
+}
+
+.tt-entry-actions {
+    padding: 7px 10px 7px 0;
+}
+
+/* Local-day heading above groups of history rows. */
+.tt-entry-day {
+    padding: 10px 10px 2px 10px;
+    font-size: 12px;
+    font-weight: 700;
+}
+
+.tt-dark .tt-entry-day {
+    color: rgba(255, 255, 255, 0.66);
+}
+
+.tt-light .tt-entry-day {
+    color: rgba(0, 0, 0, 0.60);
+}
+
+/* Right-aligned project filter above the history list. */
+.tt-history-toggle {
+    min-width: 176px;
 }
 
 .tt-entry-cell {
@@ -727,6 +803,99 @@
 
 .tt-entry-value {
     font-weight: 600;
+}
+
+/* ---------- Compact two-line history cards ---------- */
+.tt-entries-panel,
+.tt-dark .tt-entries-panel,
+.tt-light .tt-entries-panel {
+    background-color: transparent;
+    border: none;
+}
+
+.tt-entries-list {
+    spacing: 6px;
+    padding: 2px 0;
+}
+
+.tt-entry-row {
+    spacing: 0;
+    padding: 0;
+    border-radius: 9px;
+}
+
+.tt-dark .tt-entry-row {
+    background-color: rgba(255, 255, 255, 0.045);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+}
+
+.tt-light .tt-entry-row {
+    background-color: rgba(0, 0, 0, 0.025);
+    border: 1px solid rgba(0, 0, 0, 0.10);
+}
+
+.tt-entry-main {
+    padding: 7px 0 7px 9px;
+    border: none;
+    border-radius: 9px 0 0 9px;
+    background-color: transparent;
+}
+
+.tt-dark .tt-entry-main:hover,
+.tt-dark .tt-entry-main:focus {
+    background-color: rgba(255, 255, 255, 0.055);
+}
+
+.tt-light .tt-entry-main:hover,
+.tt-light .tt-entry-main:focus {
+    background-color: rgba(0, 0, 0, 0.04);
+}
+
+.tt-entry-actions {
+    spacing: 2px;
+    padding: 6px 8px 6px 0;
+}
+
+.tt-entry-card-lines {
+    spacing: 2px;
+}
+
+.tt-entry-card-line {
+    spacing: 6px;
+}
+
+.tt-entry-task {
+    font-size: 13px;
+    font-weight: 600;
+}
+
+.tt-entry-meta,
+.tt-entry-time {
+    font-size: 11px;
+}
+
+.tt-entry-duration {
+    font-size: 12px;
+    font-weight: 700;
+}
+
+.tt-dark .tt-entry-meta,
+.tt-dark .tt-entry-time {
+    color: rgba(255, 255, 255, 0.56);
+}
+
+.tt-light .tt-entry-meta,
+.tt-light .tt-entry-time {
+    color: rgba(0, 0, 0, 0.54);
+}
+
+.tt-entry-day {
+    padding: 5px 4px 0 4px;
+    font-size: 11px;
+}
+
+.tt-history-toggle {
+    min-width: 140px;
 }
 
 /* ---------- Dashboard ---------- */
@@ -883,7 +1052,7 @@
 }
 
 .tt-list-empty {
-    width: 350px;
+    width: 220px;
 }
 
 /* ---------- Settings ---------- */
@@ -1086,7 +1255,6 @@
 
 /* ---------- Accent colours ---------- */
 /* blue */
-.tt-accent-blue .tt-tab.tt-active,
 .tt-accent-blue .tt-toggle.tt-toggle-active,
 .tt-accent-blue .tt-btn.tt-primary,
 .tt-accent-blue .tt-start-btn {
@@ -1103,7 +1271,6 @@
 }
 
 /* teal */
-.tt-accent-teal .tt-tab.tt-active,
 .tt-accent-teal .tt-toggle.tt-toggle-active,
 .tt-accent-teal .tt-btn.tt-primary,
 .tt-accent-teal .tt-start-btn {
@@ -1120,7 +1287,6 @@
 }
 
 /* green */
-.tt-accent-green .tt-tab.tt-active,
 .tt-accent-green .tt-toggle.tt-toggle-active,
 .tt-accent-green .tt-btn.tt-primary,
 .tt-accent-green .tt-start-btn {
@@ -1137,7 +1303,6 @@
 }
 
 /* yellow */
-.tt-accent-yellow .tt-tab.tt-active,
 .tt-accent-yellow .tt-toggle.tt-toggle-active,
 .tt-accent-yellow .tt-btn.tt-primary,
 .tt-accent-yellow .tt-start-btn {
@@ -1154,7 +1319,6 @@
 }
 
 /* orange */
-.tt-accent-orange .tt-tab.tt-active,
 .tt-accent-orange .tt-toggle.tt-toggle-active,
 .tt-accent-orange .tt-btn.tt-primary,
 .tt-accent-orange .tt-start-btn {
@@ -1171,7 +1335,6 @@
 }
 
 /* red */
-.tt-accent-red .tt-tab.tt-active,
 .tt-accent-red .tt-toggle.tt-toggle-active,
 .tt-accent-red .tt-btn.tt-primary,
 .tt-accent-red .tt-start-btn {
@@ -1188,7 +1351,6 @@
 }
 
 /* pink */
-.tt-accent-pink .tt-tab.tt-active,
 .tt-accent-pink .tt-toggle.tt-toggle-active,
 .tt-accent-pink .tt-btn.tt-primary,
 .tt-accent-pink .tt-start-btn {
@@ -1205,7 +1367,6 @@
 }
 
 /* purple */
-.tt-accent-purple .tt-tab.tt-active,
 .tt-accent-purple .tt-toggle.tt-toggle-active,
 .tt-accent-purple .tt-btn.tt-primary,
 .tt-accent-purple .tt-start-btn {
@@ -1222,7 +1383,6 @@
 }
 
 /* slate */
-.tt-accent-slate .tt-tab.tt-active,
 .tt-accent-slate .tt-toggle.tt-toggle-active,
 .tt-accent-slate .tt-btn.tt-primary,
 .tt-accent-slate .tt-start-btn {
@@ -1237,6 +1397,29 @@
 .tt-light.tt-accent-slate .tt-selected-mark {
     color: #586e82;
 }
+
+/* Active navigation is indicated by colour, not a filled/bordered button. */
+.tt-light .tt-tab.tt-active .tt-tab-label {
+    color: rgba(0, 0, 0, 0.90);
+}
+.tt-accent-blue .tt-tab.tt-active .tt-tab-label { color: #62a0ea; }
+.tt-light.tt-accent-blue .tt-tab.tt-active .tt-tab-label { color: #1c71d8; }
+.tt-accent-teal .tt-tab.tt-active .tt-tab-label { color: #5bc8d9; }
+.tt-light.tt-accent-teal .tt-tab.tt-active .tt-tab-label { color: #157f92; }
+.tt-accent-green .tt-tab.tt-active .tt-tab-label { color: #57c46a; }
+.tt-light.tt-accent-green .tt-tab.tt-active .tt-tab-label { color: #2b7a39; }
+.tt-accent-yellow .tt-tab.tt-active .tt-tab-label { color: #f5c211; }
+.tt-light.tt-accent-yellow .tt-tab.tt-active .tt-tab-label { color: #9c6a00; }
+.tt-accent-orange .tt-tab.tt-active .tt-tab-label { color: #ff8c42; }
+.tt-light.tt-accent-orange .tt-tab.tt-active .tt-tab-label { color: #c34f00; }
+.tt-accent-red .tt-tab.tt-active .tt-tab-label { color: #ff7b72; }
+.tt-light.tt-accent-red .tt-tab.tt-active .tt-tab-label { color: #c01c28; }
+.tt-accent-pink .tt-tab.tt-active .tt-tab-label { color: #f08bb8; }
+.tt-light.tt-accent-pink .tt-tab.tt-active .tt-tab-label { color: #b94b83; }
+.tt-accent-purple .tt-tab.tt-active .tt-tab-label { color: #c061cb; }
+.tt-light.tt-accent-purple .tt-tab.tt-active .tt-tab-label { color: #813d9c; }
+.tt-accent-slate .tt-tab.tt-active .tt-tab-label { color: #9eb2c4; }
+.tt-light.tt-accent-slate .tt-tab.tt-active .tt-tab-label { color: #586e82; }
 
 /* Danger buttons must keep their red colour on every accent. */
 .tt-btn.tt-danger {

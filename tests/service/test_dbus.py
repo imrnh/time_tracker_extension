@@ -183,6 +183,19 @@ class DbusIntegrationTests(unittest.TestCase):
         self.assertTrue(self._pump_for_signal())
         self.assertEqual(self._call("GetSnapshot")["github"]["client_id"], "client-id-xyz")
 
+    def test_countdown_expires_without_snapshot_polling(self):
+        result = self._call("StartCountdown", "(d)", (0.2,))
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["snapshot"]["mode"], "timer")
+        self.assertIsNotNone(result["snapshot"]["countdown"])
+
+        # Do not poll GetSnapshot while waiting: the service's own GLib
+        # timeout must expire and clear the countdown.
+        time.sleep(0.7)
+        snap = self._call("GetSnapshot")
+        self.assertIsNone(snap["countdown"])
+        self.assertEqual(snap["mode"], "timer")
+
     def test_clean_sigterm_shutdown(self):
         self.assertEqual(self._call("GetSnapshot")["version"], 1)
         self.proc.terminate()

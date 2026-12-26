@@ -1,7 +1,10 @@
-"""Token storage backends for GitHub credentials.
+"""Token storage backends for cloud credentials.
 
 Tokens never touch the local data file. Production uses GNOME Keyring through
 libsecret. Tests use MemoryTokenStore.
+
+Each provider (GitHub, Google Drive) uses its own keyring attribute kind so
+credentials from different providers never collide.
 """
 
 from __future__ import annotations
@@ -38,10 +41,16 @@ class MemoryTokenStore:
 
 
 class SecretTokenStore:
-    """GNOME Keyring storage using libsecret through PyGObject."""
+    """GNOME Keyring storage using libsecret through PyGObject.
 
-    def __init__(self) -> None:
+    ``kind`` separates providers: use ``KEYRING_KIND`` for GitHub tokens and
+    ``GOOGLE_KEYRING_KIND`` for Google Drive tokens.
+    """
+
+    def __init__(self, kind: str = KEYRING_KIND, label: str = KEYRING_LABEL) -> None:
         self._lock = threading.Lock()
+        self._kind = kind
+        self._label = label
         self._schema = None
         self._Secret = None
         try:
@@ -62,7 +71,7 @@ class SecretTokenStore:
             ) from exc
 
     def load(self) -> dict[str, Any] | None:
-        attrs = {"kind": KEYRING_KIND}
+        attrs = {"kind": self._kind}
         try:
             with self._lock:
                 raw = self._Secret.password_lookup_sync(
@@ -75,30 +84,30 @@ class SecretTokenStore:
         try:
             data = json.loads(raw)
         except (TypeError, ValueError) as exc:
-            raise TokenStoreError("Stored GitHub credentials are damaged.") from exc
+            raise TokenStoreError("Stored cloud credentials are damaged.") from exc
         if not isinstance(data, dict):
-            raise TokenStoreError("Stored GitHub credentials are damaged.")
+            raise TokenStoreError("Stored cloud credentials are damaged.")
         return data
 
     def save(self, tokens: dict[str, Any]) -> None:
-        attrs = {"kind": KEYRING_KIND}
+        attrs = {"kind": self._kind}
         try:
             with self._lock:
                 result = self._Secret.password_store_sync(
                     self._schema,
                     attrs,
                     self._Secret.COLLECTION_DEFAULT,
-                    KEYRING_LABEL,
+                    self._label,
                     json.dumps(tokens),
                     None,
                 )
         except Exception as exc:  # pragma: no cover - keyring daemon errors
             raise TokenStoreError(f"Cannot save to GNOME Keyring: {exc}") from exc
         if result is False:
-            raise TokenStoreError("GNOME Keyring refused to save the GitHub sign-in.")
+            raise TokenStoreError("GNOME Keyring refused to save the sign-in.")
 
     def clear(self) -> None:
-        attrs = {"kind": KEYRING_KIND}
+        attrs = {"kind": self._kind}
         try:
             with self._lock:
                 self._Secret.password_clear_sync(self._schema, attrs, None)
@@ -122,9 +131,13 @@ class UnavailableTokenStore:
         raise TokenStoreError(self.reason)
 
 
-def default_token_store() -> Any:
-    """Return the production token store, or an erroring fallback."""
+def default_token_store(kind: str = KEYRING_KIND, label: str = KEYRING_LABEL) -> Any:
+    """Return the production token store, or an erroring fallback.
+
+    Pass a provider-specific ``kind``/``label`` (see the constants module) to
+    keep credentials for different providers in separate keyring entries.
+    """
     try:
-        return SecretTokenStore()
+        return SecretTokenStore(kind=kind, label=label)
     except TokenStoreError as exc:
         return UnavailableTokenStore(str(exc))

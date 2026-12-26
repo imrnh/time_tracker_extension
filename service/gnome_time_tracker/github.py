@@ -11,12 +11,21 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Any
 
+from .backup import (
+    legacy_device_id,
+    month_key,
+    monthly_filename,
+    parse_monthly_filename,
+    split_legacy_doc,
+    valid_month_key,
+)
 from .constants import (
     BACKUP_PATH_PREFIX,
     DEFAULT_VERIFICATION_URI,
     GITHUB_API_BASE,
     GITHUB_API_VERSION,
     GITHUB_OAUTH_BASE,
+    LEGACY_BACKUP_PATH_PREFIX,
 )
 from .tokens import TokenStoreError
 
@@ -476,27 +485,38 @@ class GitHubClient:
         query = urllib.parse.urlencode({"ref": branch})
         return f"/repos/{urllib.parse.quote(owner, safe='')}/{urllib.parse.quote(repo, safe='')}/contents/{safe_path}?{query}"
 
-    def list_device_files(self, client_id: str, owner: str, repo: str, branch: str) -> list[dict[str, Any]]:
-        path = f"/repos/{urllib.parse.quote(owner, safe='')}/{urllib.parse.quote(repo, safe='')}/contents/{BACKUP_PATH_PREFIX}"
-        query = urllib.parse.urlencode({"ref": branch})
+    def _list_dir(self, client_id: str, owner: str, repo: str, branch: str, path: str) -> list[dict[str, Any]]:
+        url = (
+            f"/repos/{urllib.parse.quote(owner, safe='')}/{urllib.parse.quote(repo, safe='')}"
+            f"/contents/{urllib.parse.quote(path.strip('/'), safe='/')}?{urllib.parse.urlencode({'ref': branch})}"
+        )
         try:
-            _, payload = self._api_request("GET", f"{path}?{query}", client_id=client_id, expected_status=(200, 404))
+            _, payload = self._api_request("GET", url, client_id=client_id, expected_status=(200, 404))
         except GitHubApiError as exc:
             if exc.status == 404:
                 return []
             raise
-        if payload is None:
-            return []
-        if isinstance(payload, dict):
-            # A single file (unexpected for a directory) or an error object.
-            return []
         if not isinstance(payload, list):
             return []
         return [
             item for item in payload
             if isinstance(item, dict)
             and item.get("type") == "file"
-            and str(item.get("name", "")).endswith(".json")
+            and isinstance(item.get("name"), str)
+        ]
+
+    def list_device_files(self, client_id: str, owner: str, repo: str, branch: str) -> list[dict[str, Any]]:
+        """List monthly backup files under the new cloud backup folder."""
+        return [
+            item for item in self._list_dir(client_id, owner, repo, branch, BACKUP_PATH_PREFIX)
+            if parse_monthly_filename(item["name"]) is not None
+        ]
+
+    def list_legacy_device_files(self, client_id: str, owner: str, repo: str, branch: str) -> list[dict[str, Any]]:
+        """List legacy ``data/devices/<device_id>.json`` backup files."""
+        return [
+            item for item in self._list_dir(client_id, owner, repo, branch, LEGACY_BACKUP_PATH_PREFIX)
+            if legacy_device_id(item["name"]) is not None
         ]
 
     def _get_file_text(self, client_id: str, owner: str, repo: str, entry: dict[str, Any], branch: str) -> str | None:
@@ -531,15 +551,42 @@ class GitHubClient:
             return response.body.decode("utf-8", errors="replace")
         return None
 
-    def pull_remote_docs(self, client_id: str, repo: dict[str, Any], skip_device_id: str) -> list[dict[str, Any]]:
+    def pull_remote_docs(
+        self,
+        client_id: str,
+        repo: dict[str, Any],
+        skip_device_id: str = "",
+        *,
+        months: list[str] | None = None,
+        migrate_legacy: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Pull monthly backup documents and migrate legacy device backups.
+
+        Legacy ``data/devices/<device_id>.json`` documents are split by UTC+0
+        month and copied into ``APP_NAME/usage_data/device/<device_id>_<YYYY-MM>.json``
+        when the monthly file does not exist yet. Old files are left in place so
+        no data can be lost. ``months`` optionally restricts returned documents
+        to the requested UTC+0 months; migration itself always covers all
+        months found in legacy files.
+        """
         owner, name = repo["owner"], repo["name"]
         branch = repo.get("branch") or "main"
+        month_filter = (
+            {m for m in months if valid_month_key(m)}
+            if months is not None else None
+        )
         files = self.list_device_files(client_id, owner, name, branch)
+        existing_names = {str(entry.get("name") or "") for entry in files}
         docs: list[dict[str, Any]] = []
         for entry in files:
             filename = str(entry.get("name") or "")
-            dev_id = filename[:-5] if filename.endswith(".json") else filename
-            if dev_id == skip_device_id:
+            parsed = parse_monthly_filename(filename)
+            if not parsed:
+                continue
+            dev_id, month = parsed
+            if dev_id and skip_device_id and dev_id == skip_device_id:
+                continue
+            if month_filter is not None and month not in month_filter:
                 continue
             text = self._get_file_text(client_id, owner, name, entry, branch)
             if text is None:
@@ -549,7 +596,53 @@ class GitHubClient:
             except ValueError as exc:
                 raise GitHubError(f"Backup file {filename} is not valid JSON.") from exc
             if isinstance(doc, dict):
+                if not doc.get("month"):
+                    doc["month"] = month
                 docs.append(doc)
+
+        if migrate_legacy:
+            for entry in self.list_legacy_device_files(client_id, owner, name, branch):
+                filename = str(entry.get("name") or "")
+                legacy_dev = legacy_device_id(filename)
+                if not legacy_dev:
+                    continue
+                text = self._get_file_text(client_id, owner, name, entry, branch)
+                if text is None:
+                    continue
+                try:
+                    legacy_doc = json.loads(text)
+                except ValueError as exc:
+                    raise GitHubError(f"Backup file {filename} is not valid JSON.") from exc
+                if not isinstance(legacy_doc, dict):
+                    continue
+                converted = split_legacy_doc(
+                    legacy_doc,
+                    device_id=legacy_dev,
+                    fallback_now=self.clock(),
+                )
+                for month, month_doc in converted.items():
+                    doc_device = str(month_doc.get("device_id") or legacy_dev)
+                    target_name = monthly_filename(doc_device, month)
+                    created = False
+                    if target_name not in existing_names:
+                        self._push_file(
+                            client_id,
+                            owner,
+                            name,
+                            branch,
+                            f"{BACKUP_PATH_PREFIX}/{target_name}",
+                            month_doc,
+                        )
+                        existing_names.add(target_name)
+                        created = True
+                    if not created:
+                        continue
+                    if skip_device_id and doc_device == skip_device_id:
+                        continue
+                    if month_filter is not None and month not in month_filter:
+                        continue
+                    docs.append(month_doc)
+
         return docs
 
     def _remote_file_sha(self, client_id: str, owner: str, repo: str, path: str, branch: str) -> str | None:
@@ -563,12 +656,17 @@ class GitHubClient:
             return payload["sha"]
         return None
 
-    def push_backup(self, client_id: str, repo: dict[str, Any], device_id: str, doc: dict[str, Any]) -> dict[str, Any]:
-        owner, name = repo["owner"], repo["name"]
-        branch = repo.get("branch") or "main"
-        path = f"{BACKUP_PATH_PREFIX}/{device_id}.json"
+    def _push_file(
+        self,
+        client_id: str,
+        owner: str,
+        repo: str,
+        branch: str,
+        path: str,
+        doc: dict[str, Any],
+    ) -> dict[str, Any]:
         url = (
-            f"/repos/{urllib.parse.quote(owner, safe='')}/{urllib.parse.quote(name, safe='')}"
+            f"/repos/{urllib.parse.quote(owner, safe='')}/{urllib.parse.quote(repo, safe='')}"
             f"/contents/{urllib.parse.quote(path, safe='/')}"
         )
         body = json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -576,7 +674,7 @@ class GitHubClient:
         message = f"Backup: {time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime())} UTC"
         last_error: Exception | None = None
         for _attempt in range(3):
-            sha = self._remote_file_sha(client_id, owner, name, path, branch)
+            sha = self._remote_file_sha(client_id, owner, repo, path, branch)
             payload_body: dict[str, Any] = {
                 "message": message,
                 "content": encoded,
@@ -596,7 +694,17 @@ class GitHubClient:
             except GitHubApiError as exc:
                 last_error = exc
                 if exc.status in (409, 422):
-                    # Our own device file changed remotely; re-read sha and retry.
+                    # The file changed remotely; re-read sha and retry.
                     continue
                 raise
         raise GitHubError(str(last_error) if last_error else "Could not upload backup after retries.")
+
+    def push_backup(self, client_id: str, repo: dict[str, Any], device_id: str, doc: dict[str, Any]) -> dict[str, Any]:
+        owner, name = repo["owner"], repo["name"]
+        branch = repo.get("branch") or "main"
+        month = valid_month_key(doc.get("month")) if isinstance(doc, dict) else None
+        if not month:
+            generated = doc.get("generated_at") if isinstance(doc, dict) else None
+            month = month_key(generated if generated else self.clock())
+        path = f"{BACKUP_PATH_PREFIX}/{monthly_filename(device_id, month)}"
+        return self._push_file(client_id, owner, name, branch, path, doc)

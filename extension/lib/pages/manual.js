@@ -155,7 +155,7 @@ export class ManualEntryPage {
         ], {x_expand: true});
         this.durationBox.hide();
 
-        this.errorLabel = wrapLabel('', 'tt-error', 780);
+        this.errorLabel = wrapLabel('', 'tt-error', 0);
         this.errorLabel.hide();
 
         this.saveBtn = button('Add entry', {
@@ -170,7 +170,7 @@ export class ManualEntryPage {
         const intro = wrapLabel(
             'Add a finished session. Use start and end time, or enter a duration in minutes.',
             'tt-muted',
-            780
+            0
         );
 
         this.root.add_child(label('Manual entry', 'tt-section-title'));

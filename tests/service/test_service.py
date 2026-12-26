@@ -6,6 +6,7 @@ import unittest
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+from fakes import FakeGoogleCloudClient
 from gnome_time_tracker.github import GitHubClient
 from gnome_time_tracker.service import TimeTrackerService
 from gnome_time_tracker.tokens import MemoryTokenStore
@@ -23,11 +24,13 @@ class ServiceDispatchTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.now = [stamp(2026, 12, 20, 12, 0)]
         self.tokens = MemoryTokenStore()
+        self.google_client = FakeGoogleCloudClient(MemoryTokenStore())
         self.service = TimeTrackerService(
             self.tmp.name,
             tz=UTC,
             clock=lambda: self.now[0],
             token_store=self.tokens,
+            google_client=self.google_client,
             enable_extension=False,
             start_worker=False,
             default_client_id="default-cid",
@@ -48,7 +51,13 @@ class ServiceDispatchTests(unittest.TestCase):
         self.assertEqual(snap["github"]["login_status"], "idle")
         self.assertEqual(snap["github"]["default_client_id"], "default-cid")
         self.assertEqual(snap["github"]["client_id"], "")
-        self.assertEqual(snap["settings"], {})
+        self.assertEqual(snap["settings"], {
+            "cloud_provider": "github",
+            "week_start": "saturday",
+        })
+        self.assertEqual(snap["cloud_provider"], "github")
+        self.assertEqual(snap["cloud"]["provider"], "github")
+        self.assertFalse(snap["google_drive"]["connected"])
 
     def test_full_mutation_flow_through_dispatch(self):
         result = self.call("AddProject", "  Thesis  ")
@@ -163,6 +172,68 @@ class ServiceDispatchTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertIn("Invalid arguments", result["error"])
 
+    def test_week_start_setting_through_dispatch(self):
+        p = self.call("AddProject", "P")["snapshot"]["projects"][0]
+        t = self.call("AddTaskType", p["id"], "T")["snapshot"]["projects"][0]["task_types"][0]
+        entry = self.call(
+            "AddManualEntry", "Late Sunday", p["id"], t["id"],
+            stamp(2026, 12, 13, 23),   # Sun Dec 13 23:00 UTC
+            stamp(2026, 12, 14, 1),    # Mon Dec 14 01:00 UTC
+        )
+        self.assertTrue(entry["ok"])
+        before_entries = self.call("GetEntries", "")["entries"]
+
+        # Default Saturday: Sun Dec 20 is in the week Dec 19 - Dec 25.
+        default_report = self.call("GetDashboard", "week", 0)
+        self.assertTrue(default_report["ok"])
+        self.assertEqual(default_report["report"]["total_seconds"], 0)
+        previous_week = self.call("GetDashboard", "week", -1)
+        self.assertEqual(previous_week["report"]["total_seconds"], 2 * 3600)
+
+        changed = self.call("SetWeekStart", "monday")
+        self.assertTrue(changed["ok"])
+        self.assertEqual(changed["snapshot"]["settings"]["week_start"], "monday")
+        self.assertEqual(self.call("GetSnapshot")["settings"]["week_start"], "monday")
+        monday_report = self.call("GetDashboard", "week", 0)
+        self.assertEqual(monday_report["report"]["total_seconds"], 3600)
+        self.assertEqual(monday_report["report"]["range_start"], stamp(2026, 12, 14))
+
+        invalid = self.call("SetWeekStart", "notaday")
+        self.assertFalse(invalid["ok"])
+        self.assertIn("week start", invalid["error"].lower())
+        self.assertEqual(self.call("GetSnapshot")["settings"]["week_start"], "monday")
+        # Existing entry data is unchanged by the setting.
+        self.assertEqual(self.call("GetEntries", "")["entries"], before_entries)
+
+    def test_dashboard_aggregates_merged_other_device_data(self):
+        p = self.call("AddProject", "Local")["snapshot"]["projects"][0]
+        t = self.call("AddTaskType", p["id"], "Type")["snapshot"]["projects"][0]["task_types"][0]
+        self.assertTrue(self.call(
+            "AddManualEntry", "Local task", p["id"], t["id"],
+            self.now[0] - 3600, self.now[0] - 1800,
+        )["ok"])
+        now = self.now[0]
+        remote_doc = {
+            "schema": 1,
+            "device_id": "other-device",
+            "month": "2026-12",
+            "projects": [{"id": "rp", "name": "Remote", "created_at": now, "updated_at": now, "deleted": False}],
+            "task_types": [{"id": "rt", "project_id": "rp", "name": "Remote type", "created_at": now, "updated_at": now, "deleted": False}],
+            "entries": [{
+                "id": "re", "project_id": "rp", "task_type_id": "rt", "task_name": "Remote task",
+                "start_ts": now - 7200, "end_ts": now - 5400, "source": "timer",
+                "created_at": now, "updated_at": now, "deleted": False,
+            }],
+        }
+        self.assertTrue(self.service.store.merge_backup_docs([remote_doc]))
+        report = self.call("GetDashboard", "day", 0)
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["report"]["total_seconds"], 1800 + 1800)
+        self.assertEqual(
+            {row["name"]: row["seconds"] for row in report["report"]["by_project"]},
+            {"Local": 1800, "Remote": 1800},
+        )
+
     def test_github_methods_validation_immediate(self):
         result = self.call("StartGitHubLogin", "  ")
         self.assertFalse(result["ok"])
@@ -188,6 +259,76 @@ class ServiceDispatchTests(unittest.TestCase):
         result = self.call("DisconnectGitHub")
         self.assertTrue(result["ok"])
         self.assertEqual(self.call("GetSnapshot")["github"]["client_id"], "cid-123")
+
+    def test_cloud_provider_selection_and_google_login_validation(self):
+        result = self.call("SetCloudProvider", "google_drive")
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["snapshot"]["cloud_provider"], "google_drive")
+        self.assertEqual(result["snapshot"]["cloud"]["provider"], "google_drive")
+        self.assertEqual(result["snapshot"]["settings"]["cloud_provider"], "google_drive")
+
+        result = self.call("StartCloudLogin", "google_drive", "", "")
+        self.assertFalse(result["ok"])
+        self.assertIn("Client ID", result["error"])
+        result = self.call("StartCloudLogin", "google_drive", "google-cid", "")
+        self.assertFalse(result["ok"])
+        self.assertIn("client secret", result["error"])
+
+        result = self.call("StartCloudLogin", "google_drive", "google-cid", "google-secret")
+        self.assertTrue(result["ok"])
+        self.assertEqual(self.google_client.configured, ("google-cid", "google-secret"))
+        snap = self.call("GetSnapshot")
+        self.assertEqual(snap["google_drive"]["client_id"], "google-cid")
+        self.assertEqual(snap["google_drive"]["login_status"], "starting")
+        self.assertNotIn("google-secret", json.dumps(snap))
+
+        self.assertTrue(self.call("CancelCloudLogin", "google_drive")["ok"])
+        self.assertEqual(self.call("GetSnapshot")["google_drive"]["login_status"], "idle")
+        self.assertTrue(self.call("DisconnectCloud", "google_drive")["ok"])
+        self.assertIsNone(self.call("GetSnapshot")["google_drive"]["repo"])
+        self.assertFalse(self.call("SetCloudProvider", "invalid")["ok"])
+
+        self.call("SetCloudProvider", "github")
+        self.assertEqual(self.call("GetSnapshot")["cloud_provider"], "github")
+
+    def test_countdown_mode_start_cancel_and_expiration(self):
+        snap = self.call("GetSnapshot")
+        self.assertEqual(snap["mode"], "time_tracker")
+        self.assertIsNone(snap["countdown"])
+
+        # Invalid input must not implicitly change modes.
+        result = self.call("StartCountdown", 0)
+        self.assertFalse(result["ok"])
+        self.assertEqual(self.call("GetSnapshot")["mode"], "time_tracker")
+
+        result = self.call("SetMode", "timer")
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["snapshot"]["mode"], "timer")
+
+        result = self.call("StartCountdown", 60)
+        self.assertTrue(result["ok"])
+        countdown = result["snapshot"]["countdown"]
+        self.assertEqual(countdown["duration_ts"], 60)
+        self.assertEqual(countdown["end_ts"], self.now[0] + 60)
+        self.assertEqual(result["snapshot"]["mode"], "timer")
+        self.assertFalse(self.call("SetMode", "time_tracker")["ok"])
+
+        self.now[0] += 59
+        self.assertIsNotNone(self.call("GetSnapshot")["countdown"])
+        self.now[0] += 1
+        self.assertIsNone(self.call("GetSnapshot")["countdown"])
+        self.assertTrue(self.call("SetMode", "time_tracker")["ok"])
+
+        # Starting directly from tracking mode selects Timer mode.
+        result = self.call("StartCountdown", 30)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["snapshot"]["mode"], "timer")
+        result = self.call("StartTimer", "", "", "", 0)
+        self.assertFalse(result["ok"])
+        self.assertIn("Switch to Time Tracker mode", result["error"])
+        result = self.call("CancelCountdown")
+        self.assertTrue(result["ok"])
+        self.assertIsNone(result["snapshot"]["countdown"])
 
     def test_connected_initial_state_and_keyring_error(self):
         now = self.now[0]

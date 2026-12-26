@@ -16,6 +16,12 @@ from datetime import date, datetime, time as dt_time, timedelta
 from typing import Any, Callable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from .backup import (
+    group_entries_by_month,
+    make_month_doc,
+    month_key,
+    month_keys_between,
+)
 from .constants import MAX_NAME_LENGTH, SCHEMA_VERSION
 
 WEEKDAYS_ABBR = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
@@ -28,6 +34,41 @@ MONTHS_FULL = (
     "July", "August", "September", "October", "November", "December",
 )
 VALID_PERIODS = ("day", "week", "month", "year")
+VALID_WEEK_STARTS = (
+    "monday",
+    "tuesday",
+    "wednesday",
+    "thursday",
+    "friday",
+    "saturday",
+    "sunday",
+)
+_WEEK_START_ALIASES = {
+    "mon": "monday",
+    "tue": "tuesday",
+    "tues": "tuesday",
+    "wed": "wednesday",
+    "thu": "thursday",
+    "thur": "thursday",
+    "thurs": "thursday",
+    "fri": "friday",
+    "sat": "saturday",
+    "sun": "sunday",
+}
+DEFAULT_WEEK_START = "saturday"
+_WEEKDAY_INDEX = {name: index for index, name in enumerate(VALID_WEEK_STARTS)}
+
+
+def normalize_week_start(value: Any, *, strict: bool = True) -> str:
+    """Normalize a weekday name/abbreviation to its lowercase full name."""
+    if isinstance(value, str):
+        text = value.strip().lower()
+        text = _WEEK_START_ALIASES.get(text, text)
+        if text in _WEEKDAY_INDEX:
+            return text
+    if strict:
+        raise StoreError("Choose a valid week start day.")
+    return DEFAULT_WEEK_START
 
 
 class StoreError(ValueError):
@@ -103,6 +144,10 @@ def _add_months(start: datetime, months: int) -> datetime:
     return start.replace(year=year, month=month, day=day)
 
 
+VALID_MODES = ("time_tracker", "timer")
+MAX_COUNTDOWN_SECONDS = 7 * 24 * 60 * 60  # 7 days
+
+
 def _default_state(device_id: str) -> dict[str, Any]:
     return {
         "schema": SCHEMA_VERSION,
@@ -111,7 +156,12 @@ def _default_state(device_id: str) -> dict[str, Any]:
         "task_types": [],
         "entries": [],
         "active": None,
+        "mode": "time_tracker",
+        "countdown": None,
+        "cloud_provider": "github",
+        "week_start": DEFAULT_WEEK_START,
         "github": {"client_id": "", "login": "", "repo": None},
+        "google_drive": {"client_id": "", "login": "", "repo": None},
         "sync_pending": False,
         "last_sync_ts": 0.0,
         "last_sync_error": "",
@@ -178,20 +228,46 @@ class Store:
             value = loaded.get(key, copy.deepcopy(default))
             if key == "device_id" and not value:
                 value = default
-            if key == "github":
-                gh = dict(default)
+            if key in ("github", "google_drive"):
+                config = dict(default)
                 if isinstance(value, dict):
-                    gh.update({k: value[k] for k in ("client_id", "login", "repo") if k in value})
-                value = gh
+                    config.update({k: value[k] for k in ("client_id", "login", "repo") if k in value})
+                value = config
             state[key] = value
+        if state["cloud_provider"] not in ("github", "google_drive"):
+            state["cloud_provider"] = "github"
+        state["week_start"] = normalize_week_start(state.get("week_start"), strict=False)
         state["schema"] = SCHEMA_VERSION
         for key in ("projects", "task_types", "entries"):
             if not isinstance(state[key], list):
                 state[key] = []
         if state["active"] is not None and not isinstance(state["active"], dict):
             state["active"] = None
-        if state["github"].get("repo") is not None and not isinstance(state["github"]["repo"], dict):
-            state["github"]["repo"] = None
+        if state["mode"] not in VALID_MODES:
+            state["mode"] = "time_tracker"
+        if state["countdown"] is not None:
+            cd = state["countdown"]
+            if not isinstance(cd, dict):
+                state["countdown"] = None
+            else:
+                try:
+                    duration = float(cd.get("duration_ts", 0.0))
+                    started = float(cd.get("started_ts", 0.0))
+                    end = float(cd.get("end_ts", 0.0))
+                    if not all(math.isfinite(v) for v in (duration, started, end)):
+                        raise ValueError
+                    if duration <= 0 or started <= 0 or end <= 0:
+                        raise ValueError
+                    state["countdown"] = {
+                        "duration_ts": duration,
+                        "started_ts": started,
+                        "end_ts": end,
+                    }
+                except (TypeError, ValueError):
+                    state["countdown"] = None
+        for provider in ("github", "google_drive"):
+            if state[provider].get("repo") is not None and not isinstance(state[provider]["repo"], dict):
+                state[provider]["repo"] = None
         return state
 
     def _save_locked(self) -> None:
@@ -449,6 +525,62 @@ class Store:
             self._commit_backup_change(now)
             return copy.deepcopy(entry)
 
+    # ------------------------------------------------------------------ mode and countdown
+    def set_mode(self, mode: Any) -> None:
+        if mode not in VALID_MODES:
+            raise StoreError("Invalid mode.")
+        with self.lock:
+            if self.state.get("active") or self.state.get("countdown"):
+                raise StoreError("Stop the running timer before switching modes.")
+            self.state["mode"] = mode
+            self._save_locked()
+
+    def start_countdown(self, duration_seconds: Any) -> dict[str, Any]:
+        duration = _finite(duration_seconds, "Duration")
+        if duration <= 0:
+            raise StoreError("Duration must be positive.")
+        if duration > MAX_COUNTDOWN_SECONDS:
+            raise StoreError("Duration cannot exceed 7 days.")
+        with self.lock:
+            if self.state.get("active"):
+                raise StoreError("Stop the running timer before starting a countdown.")
+            if self.state.get("countdown"):
+                raise StoreError("A countdown is already running.")
+            # Starting a countdown implicitly selects Timer mode. Validation
+            # and concurrency guards above run before this state change.
+            self.state["mode"] = "timer"
+            now = self.now()
+            countdown = {
+                "duration_ts": duration,
+                "started_ts": now,
+                "end_ts": now + duration,
+            }
+            self.state["countdown"] = countdown
+            self._save_locked()
+            return copy.deepcopy(countdown)
+
+    def cancel_countdown(self) -> None:
+        with self.lock:
+            if self.state.get("countdown"):
+                self.state["countdown"] = None
+                self._save_locked()
+
+    def expire_countdown(self) -> bool:
+        with self.lock:
+            countdown = self.state.get("countdown")
+            if not countdown:
+                return False
+            if float(countdown["end_ts"]) <= self.now():
+                self.state["countdown"] = None
+                self._save_locked()
+                return True
+            return False
+
+    def get_countdown(self) -> dict[str, Any] | None:
+        with self.lock:
+            countdown = self.state.get("countdown")
+            return copy.deepcopy(countdown) if countdown else None
+
     def add_manual_entry(
         self,
         task_name: Any,
@@ -560,11 +692,21 @@ class Store:
     def get_entries(self, project_id: str) -> list[dict[str, Any]]:
         with self.lock:
             projects, types = self._name_maps()
+            now = self.now()
+            # Last 30 local calendar days: today plus the previous 29 days.
+            # The cutoff is local midnight 29 days before today.
+            local_today = datetime.fromtimestamp(now, tz=self.tz).date()
+            cutoff_date = local_today - timedelta(days=29)
+            cutoff = datetime.combine(cutoff_date, dt_time.min, tzinfo=self.tz).timestamp()
             result = []
             for entry in self.state["entries"]:
-                if entry.get("deleted", False) or entry.get("project_id") != project_id:
+                if entry.get("deleted", False):
+                    continue
+                if project_id and entry.get("project_id") != project_id:
                     continue
                 start = float(entry.get("start_ts", 0.0))
+                if start < cutoff or start > now + 2.0:
+                    continue
                 end = float(entry.get("end_ts", start))
                 result.append(
                     {
@@ -600,8 +742,14 @@ class Store:
                 f"{MONTHS_ABBR[start_date.month - 1]} {start_date.day}, {start_date.year}"
             )
         elif period == "week":
-            monday = today - timedelta(days=today.weekday())
-            start_date = monday + timedelta(days=7 * offset)
+            week_start = normalize_week_start(
+                self.state.get("week_start", DEFAULT_WEEK_START), strict=False
+            )
+            start_weekday = _WEEKDAY_INDEX[week_start]
+            week_first = today - timedelta(
+                days=(today.weekday() - start_weekday) % 7
+            )
+            start_date = week_first + timedelta(days=7 * offset)
             end_date = start_date + timedelta(days=7)
             start = datetime.combine(start_date, dt_time.min, tzinfo=tz)
             end = datetime.combine(end_date, dt_time.min, tzinfo=tz)
@@ -629,7 +777,80 @@ class Store:
 
         return start, end, label
 
-    def compute_report(self, period: str, offset: int, now: float | None = None) -> dict[str, Any]:
+    def dashboard_month_keys(
+        self, period: str, offset: int, now: float | None = None
+    ) -> list[str]:
+        """UTC+0 monthly backup keys covering a dashboard period window."""
+        if period not in VALID_PERIODS:
+            raise StoreError("Invalid dashboard period.")
+        try:
+            offset_int = int(offset)
+        except (TypeError, ValueError) as exc:
+            raise StoreError("Invalid dashboard offset.") from exc
+        with self.lock:
+            if now is None:
+                now = self.now()
+            start_dt, end_dt, _label = self._period_window(period, offset_int, now)
+            return month_keys_between(start_dt.timestamp(), end_dt.timestamp())
+
+    def _combined_records(
+        self, extra_docs: list[dict[str, Any]] | None
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+        """Combine local records with remote docs using newest updated_at per id."""
+        projects_by_id: dict[str, dict[str, Any]] = {}
+        types_by_id: dict[str, dict[str, Any]] = {}
+        entries_by_id: dict[str, dict[str, Any]] = {}
+
+        def apply(items: list[Any], target: dict[str, dict[str, Any]]) -> None:
+            for record in items or []:
+                if not isinstance(record, dict):
+                    continue
+                rec_id = record.get("id")
+                if not isinstance(rec_id, str) or not rec_id:
+                    continue
+                existing = target.get(rec_id)
+                if existing is None:
+                    target[rec_id] = record
+                    continue
+                try:
+                    incoming_updated = float(record.get("updated_at", 0.0))
+                except (TypeError, ValueError):
+                    incoming_updated = 0.0
+                try:
+                    existing_updated = float(existing.get("updated_at", 0.0))
+                except (TypeError, ValueError):
+                    existing_updated = 0.0
+                if incoming_updated > existing_updated:
+                    target[rec_id] = record
+
+        apply(self.state["projects"], projects_by_id)
+        apply(self.state["task_types"], types_by_id)
+        apply(self.state["entries"], entries_by_id)
+        for doc in extra_docs or []:
+            if not isinstance(doc, dict):
+                continue
+            apply(doc.get("projects"), projects_by_id)
+            apply(doc.get("task_types"), types_by_id)
+            apply(doc.get("entries"), entries_by_id)
+        return (
+            list(projects_by_id.values()),
+            list(types_by_id.values()),
+            list(entries_by_id.values()),
+        )
+
+    def compute_report(
+        self,
+        period: str,
+        offset: int,
+        now: float | None = None,
+        extra_docs: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Compute a dashboard report.
+
+        ``extra_docs`` are optional monthly backup documents (for example
+        fetched from other devices). They are combined read-only with local
+        records; the newest ``updated_at`` per record id wins.
+        """
         if period not in VALID_PERIODS:
             raise StoreError("Invalid dashboard period.")
         try:
@@ -642,14 +863,28 @@ class Store:
             start_dt, end_dt, label = self._period_window(period, offset_int, now)
             range_start = start_dt.timestamp()
             range_end = end_dt.timestamp()
-            projects, types = self._name_maps()
+            if extra_docs:
+                project_records, type_records, entry_records = self._combined_records(extra_docs)
+                projects = {
+                    p["id"]: p.get("name", "")
+                    for p in project_records
+                    if isinstance(p.get("id"), str)
+                }
+                types = {
+                    t["id"]: t.get("name", "")
+                    for t in type_records
+                    if isinstance(t.get("id"), str)
+                }
+            else:
+                projects, types = self._name_maps()
+                entry_records = self.state["entries"]
             # Keep fractional intersections until each group has been
             # accumulated. Rounding each entry first loses time when several
             # short entries belong to the same project or task type.
             by_project: dict[str, float] = {}
             by_type: dict[tuple[str, str], float] = {}
 
-            for entry in self.state["entries"]:
+            for entry in entry_records:
                 if entry.get("deleted", False):
                     continue
                 try:
@@ -709,16 +944,45 @@ class Store:
             }
 
     # ------------------------------------------------------------------ backup / merge
-    def export_backup(self) -> dict[str, Any]:
+    def export_backup(self, month: str | None = None) -> dict[str, Any]:
+        """Export one UTC+0 monthly backup document for this device."""
         with self.lock:
-            return {
-                "schema": SCHEMA_VERSION,
-                "device_id": self.state["device_id"],
-                "generated_at": self.now(),
-                "projects": copy.deepcopy(self.state["projects"]),
-                "task_types": copy.deepcopy(self.state["task_types"]),
-                "entries": copy.deepcopy(self.state["entries"]),
-            }
+            now = self.now()
+            key = month or month_key(now)
+            grouped = group_entries_by_month(self.state["entries"])
+            return make_month_doc(
+                device_id=self.state["device_id"],
+                month=key,
+                projects=self.state["projects"],
+                task_types=self.state["task_types"],
+                entries=grouped.get(key, []),
+                generated_at=now,
+                schema=SCHEMA_VERSION,
+            )
+
+    def export_backup_docs(self) -> dict[str, dict[str, Any]]:
+        """Export one monthly document per UTC+0 month containing records.
+
+        The current UTC month is always included so projects/task-types-only
+        changes are backed up even when there are no entries yet.
+        """
+        with self.lock:
+            now = self.now()
+            grouped = group_entries_by_month(self.state["entries"])
+            current = month_key(now)
+            grouped.setdefault(current, [])
+            docs: dict[str, dict[str, Any]] = {}
+            for key in sorted(grouped):
+                docs[key] = make_month_doc(
+                    device_id=self.state["device_id"],
+                    month=key,
+                    projects=self.state["projects"],
+                    task_types=self.state["task_types"],
+                    entries=grouped[key],
+                    generated_at=now,
+                    schema=SCHEMA_VERSION,
+                )
+            return docs
 
     def merge_backup_docs(self, docs: list[dict[str, Any]]) -> bool:
         """Merge remote per-device documents. Newest updated_at wins per id."""
@@ -778,20 +1042,39 @@ class Store:
             self.state["last_sync_error"] = str(message)[:1000]
             self._save_locked()
 
-    def set_repo(self, repo: dict[str, Any] | None) -> None:
+    def set_repo(self, repo: dict[str, Any] | None, *, provider: str = "github") -> None:
+        if provider not in ("github", "google_drive"):
+            raise StoreError("Unknown cloud provider.")
         with self.lock:
-            self.state["github"]["repo"] = copy.deepcopy(repo) if repo else None
+            self.state[provider]["repo"] = copy.deepcopy(repo) if repo else None
             if repo:
                 self.state["sync_pending"] = True
                 self.state["last_sync_error"] = ""
             self._save_locked()
 
-    def update_github_config(self, **fields: Any) -> None:
+    def update_github_config(self, provider: str = "github", **fields: Any) -> None:
+        if provider not in ("github", "google_drive"):
+            raise StoreError("Unknown cloud provider.")
         with self.lock:
             for key in ("client_id", "login", "repo"):
                 if key in fields:
-                    self.state["github"][key] = copy.deepcopy(fields[key])
+                    self.state[provider][key] = copy.deepcopy(fields[key])
             self._save_locked()
+
+    def set_cloud_provider(self, provider: str) -> None:
+        if provider not in ("github", "google_drive"):
+            raise StoreError("Choose GitHub or Google Drive.")
+        with self.lock:
+            self.state["cloud_provider"] = provider
+            self.state["last_sync_error"] = ""
+            self._save_locked()
+
+    def set_week_start(self, day: Any) -> str:
+        normalized = normalize_week_start(day, strict=True)
+        with self.lock:
+            self.state["week_start"] = normalized
+            self._save_locked()
+        return normalized
 
     def set_extension_enabled_attempted(self) -> None:
         with self.lock:

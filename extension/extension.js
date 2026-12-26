@@ -68,7 +68,7 @@ class Indicator extends PanelMenu.Button {
         this._box.add_child(this._timeLabel);
         this.add_child(this._box);
 
-        // Remove the default popup padding so the fixed 900×640 content
+        // Remove the default popup padding so the fixed 740×530 content
         // defines the menu surface. The native popup keeps its background,
         // rounded corners, shadow and arrow.
         this.menu.box.add_style_class_name('tt-panel-menu');
@@ -128,9 +128,22 @@ class Indicator extends PanelMenu.Button {
             return;
 
         const active = this._snapshot?.active || null;
-        const running = !!active && Number.isFinite(Number(active.start_ts));
+        const countdown = this._snapshot?.countdown || null;
+        const counting = this._snapshot?.mode === 'timer' && countdown &&
+            Number.isFinite(Number(countdown.end_ts));
+        const running = this._snapshot?.mode !== 'timer' && active &&
+            Number.isFinite(Number(active.start_ts));
 
-        if (running) {
+        if (counting) {
+            const remaining = Math.max(0, Math.ceil(Number(countdown.end_ts) - Date.now() / 1000));
+            const text = formatClock(remaining);
+            if (this._icon.visible)
+                this._icon.hide();
+            if (!this._timeLabel.visible)
+                this._timeLabel.show();
+            if (this._timeLabel.text !== text)
+                this._timeLabel.text = text;
+        } else if (running) {
             const elapsed = Math.max(
                 0,
                 Math.floor(Date.now() / 1000 - Number(active.start_ts))

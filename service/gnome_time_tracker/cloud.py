@@ -1,4 +1,4 @@
-"""Background cloud worker: GitHub sign-in, repo setup, backup pull/merge/push."""
+"""Background cloud worker for GitHub and Google Drive sign-in and backup sync."""
 
 from __future__ import annotations
 
@@ -14,7 +14,6 @@ from .constants import DEFAULT_VERIFICATION_URI
 from .github import (
     AuthError,
     DeviceFlowError,
-    GitHubClient,
     GitHubError,
 )
 from .store import Store
@@ -28,18 +27,24 @@ REPO_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 class CloudSync:
-    """Single worker thread for all GitHub network operations."""
+    """Single worker thread for one cloud provider's network operations."""
 
     def __init__(
         self,
         store: Store,
-        client: GitHubClient,
+        client: Any,
         *,
         notify_callback: Callable[[], None] | None = None,
         default_client_id: str = "",
+        provider: str = "github",
     ) -> None:
+        if provider not in ("github", "google_drive"):
+            raise ValueError(f"Unknown cloud provider: {provider}")
         self.store = store
         self.client = client
+        self.provider = provider
+        self._state_key = "github" if provider == "github" else "google_drive"
+        self._provider_name = "GitHub" if provider == "github" else "Google Drive"
         self._notify = notify_callback or (lambda: None)
         self._default_client_id = default_client_id or ""
         self._cond = threading.Condition(threading.RLock())
@@ -51,7 +56,10 @@ class CloudSync:
         self._login_status = "idle"
         self._login_error = ""
         self._user_code = ""
-        self._verification_uri = DEFAULT_VERIFICATION_URI
+        self._verification_uri = (
+            DEFAULT_VERIFICATION_URI if provider == "github"
+            else "https://accounts.google.com/o/oauth2/v2/auth"
+        )
         self._login_generation = 0
         self._device_code = ""
         self._flow_client_id = ""
@@ -85,9 +93,9 @@ class CloudSync:
             else:
                 self._connected = False
                 self._login_status = "error"
-                self._login_error = "GitHub sign-in has expired. Connect GitHub again."
+                self._login_error = f"{self._provider_name} sign-in has expired. Connect {self._provider_name} again."
         with self.store.lock:
-            repo = self.store.state["github"].get("repo")
+            repo = self.store.state[self._state_key].get("repo")
         if self._connected and repo:
             self._pull_needed = True
 
@@ -103,6 +111,8 @@ class CloudSync:
         self._thread.start()
 
     def stop(self) -> None:
+        if self.provider == "google_drive" and hasattr(self.client, "cancel_login"):
+            self.client.cancel_login()
         self._stop_event.set()
         with self._cond:
             self._cond.notify_all()
@@ -115,17 +125,27 @@ class CloudSync:
             self._cond.notify_all()
 
     # ------------------------------------------------------------------ D-Bus-facing operations
-    def start_login(self, client_id: str) -> dict[str, Any]:
+    def start_login(self, client_id: str, client_secret: str = "") -> dict[str, Any]:
         cid = client_id.strip() if isinstance(client_id, str) else ""
+        secret = client_secret.strip() if isinstance(client_secret, str) else ""
         if not cid:
-            return {"ok": False, "error": "Enter the GitHub App Client ID first."}
+            return {"ok": False, "error": f"Enter the {self._provider_name} Client ID first."}
         if len(cid) > 200:
-            return {"ok": False, "error": "The GitHub App Client ID is not valid."}
+            return {"ok": False, "error": f"The {self._provider_name} Client ID is not valid."}
+        if self.provider == "google_drive" and not secret:
+            return {"ok": False, "error": "Enter the Google OAuth client secret first."}
+        if len(secret) > 500:
+            return {"ok": False, "error": "The Google OAuth client secret is not valid."}
         with self._cond:
             if self._connected:
-                return {"ok": False, "error": "GitHub is already connected. Disconnect first to sign in again."}
+                return {"ok": False, "error": f"{self._provider_name} is already connected. Disconnect first to sign in again."}
+        if self.provider == "google_drive":
+            try:
+                self.client.configure(cid, secret)
+            except Exception as exc:
+                return {"ok": False, "error": str(exc) or "Could not save Google OAuth configuration."}
         with self.store.lock:
-            self.store.state["github"]["client_id"] = cid
+            self.store.state[self._state_key]["client_id"] = cid
             self.store.save()
         with self._cond:
             self._client_id_in_use = cid
@@ -135,7 +155,10 @@ class CloudSync:
             self._login_status = "starting"
             self._login_error = ""
             self._user_code = ""
-            self._verification_uri = DEFAULT_VERIFICATION_URI
+            self._verification_uri = (
+                DEFAULT_VERIFICATION_URI if self.provider == "github"
+                else "https://accounts.google.com/o/oauth2/v2/auth"
+            )
             self._device_code = ""
             self._flow_client_id = cid
             self._next_poll = 0.0
@@ -145,6 +168,8 @@ class CloudSync:
         return {"ok": True}
 
     def cancel_login(self) -> dict[str, Any]:
+        if self.provider == "google_drive" and hasattr(self.client, "cancel_login"):
+            self.client.cancel_login()
         with self._cond:
             self._login_generation += 1
             if self._connected:
@@ -160,6 +185,8 @@ class CloudSync:
         return {"ok": True}
 
     def create_or_connect_repo(self, repo_name: str) -> dict[str, Any]:
+        if self.provider == "google_drive":
+            return {"ok": False, "error": "Google Drive backup uses the private app-data folder automatically."}
         name = repo_name.strip() if isinstance(repo_name, str) else ""
         if not name:
             return {"ok": False, "error": "Enter a repository name."}
@@ -181,9 +208,11 @@ class CloudSync:
 
     def sync_now(self) -> dict[str, Any]:
         with self.store.lock:
-            repo = self.store.state["github"].get("repo")
+            repo = self.store.state[self._state_key].get("repo")
         with self._cond:
             if not self._connected or not repo:
+                if self.provider == "google_drive":
+                    return {"ok": False, "error": "Connect Google Drive first."}
                 return {"ok": False, "error": "Connect GitHub and a backup repository first."}
             self._pull_needed = True
             self._retry_at = 0.0
@@ -215,8 +244,8 @@ class CloudSync:
             self._backoff = BACKOFF_INITIAL
             self._cond.notify_all()
         with self.store.lock:
-            self.store.state["github"]["login"] = ""
-            self.store.state["github"]["repo"] = None
+            self.store.state[self._state_key]["login"] = ""
+            self.store.state[self._state_key]["repo"] = None
             self.store.state["last_sync_error"] = ""
             self.store.save()
         return {"ok": True}
@@ -224,13 +253,14 @@ class CloudSync:
     # ------------------------------------------------------------------ snapshot helpers
     def github_snapshot(self) -> dict[str, Any]:
         with self.store.lock:
-            gh = self.store.state["github"]
+            gh = self.store.state[self._state_key]
             client_id = gh.get("client_id") or ""
             login = gh.get("login") or ""
             repo = copy.deepcopy(gh.get("repo"))
         with self._cond:
             connected = bool(self._connected)
             return {
+                "provider": self.provider,
                 "connected": connected,
                 "login": login,
                 "login_status": self._login_status if not connected else "connected",
@@ -263,11 +293,12 @@ class CloudSync:
                 )
 
         with self.store.lock:
-            gh = self.store.state["github"]
+            gh = self.store.state[self._state_key]
             repo = copy.deepcopy(gh.get("repo"))
             pending = bool(self.store.state.get("sync_pending"))
+            selected_provider = self.store.state.get("cloud_provider", "github")
         with self._cond:
-            connected = self._connected
+            connected = self._connected and selected_provider == self.provider
             syncing = self._syncing
             pull_needed = self._pull_needed
             retry_at = self._retry_at
@@ -318,7 +349,7 @@ class CloudSync:
             with self._cond:
                 if generation == self._login_generation and self._login_status == "starting":
                     self._login_status = "error"
-                    self._login_error = str(exc) or "Could not start GitHub sign-in."
+                    self._login_error = str(exc) or f"Could not start {self._provider_name} sign-in."
                     self._connected = False
             self._notify_change()
             return
@@ -381,7 +412,7 @@ class CloudSync:
                 if generation != self._login_generation or self._login_status != "awaiting":
                     return
                 if time.time() > self._flow_expires:
-                    self._fail_login_locked(generation, str(exc) or "GitHub sign-in failed.")
+                    self._fail_login_locked(generation, str(exc) or f"{self._provider_name} sign-in failed.")
                     failed = True
                 else:
                     self._next_poll = time.time() + max(interval, 5.0)
@@ -395,14 +426,14 @@ class CloudSync:
             user = self.client.get_user(client_id)
             login = str(user.get("login") or "")
             if not login:
-                raise GitHubError("GitHub returned an empty user name.")
+                raise GitHubError(f"{self._provider_name} returned an empty user name.")
         except Exception as exc:
             try:
                 self.client.clear_tokens()
             except Exception:
                 pass
             with self._cond:
-                self._fail_login_locked(generation, str(exc) or "Could not load the GitHub profile.")
+                self._fail_login_locked(generation, str(exc) or f"Could not load the {self._provider_name} profile.")
             self._notify_change()
             return
 
@@ -417,9 +448,18 @@ class CloudSync:
             return
 
         with self.store.lock:
-            self.store.state["github"]["login"] = login
+            self.store.state[self._state_key]["login"] = login
+            if self.provider == "google_drive":
+                repo = {
+                    "name": "Time Tracker app data",
+                    "full_name": "Google Drive · App Data",
+                    "branch": "appDataFolder",
+                }
+                self.store.state[self._state_key]["repo"] = repo
+                self.store.state["sync_pending"] = True
+                self.store.state["last_sync_error"] = ""
+            repo = self.store.state[self._state_key].get("repo")
             self.store.save()
-            repo = self.store.state["github"].get("repo")
         with self._cond:
             self._connected = True
             self._login_status = "connected"
@@ -438,6 +478,8 @@ class CloudSync:
     def _fail_login_locked(self, generation: int, message: str) -> None:
         if generation != self._login_generation:
             return
+        if self.provider == "google_drive" and hasattr(self.client, "cancel_login"):
+            self.client.cancel_login()
         self._connected = False
         self._login_status = "error"
         self._login_error = message
@@ -460,15 +502,15 @@ class CloudSync:
             self._notify_change()
             return
         with self.store.lock:
-            client_id = self.store.state["github"].get("client_id") or ""
-            login = self.store.state["github"].get("login") or ""
+            client_id = self.store.state[self._state_key].get("client_id") or ""
+            login = self.store.state[self._state_key].get("login") or ""
         try:
             if not login:
                 login = str(self.client.get_user(client_id).get("login") or "")
                 if not login:
-                    raise GitHubError("GitHub returned an empty user name.")
+                    raise GitHubError(f"{self._provider_name} returned an empty user name.")
                 with self.store.lock:
-                    self.store.state["github"]["login"] = login
+                    self.store.state[self._state_key]["login"] = login
                     self.store.save()
             repo = self.client.create_or_connect_repo(client_id, login, repo_name)
             stored_repo = {
@@ -478,7 +520,7 @@ class CloudSync:
                 "branch": repo.get("branch") or "main",
             }
         except AuthError as exc:
-            message = str(exc) or "GitHub sign-in failed."
+            message = str(exc) or f"{self._provider_name} sign-in failed."
             with self._cond:
                 if epoch == self._epoch:
                     self._connected = False
@@ -500,7 +542,7 @@ class CloudSync:
             if epoch != self._epoch:
                 return
         with self.store.lock:
-            self.store.set_repo(stored_repo)
+            self.store.set_repo(stored_repo, provider=self.provider)
         with self._cond:
             self._repo_setup_status = "idle"
             self._repo_setup_error = ""
@@ -523,7 +565,7 @@ class CloudSync:
         auth_error: AuthError | None = None
         try:
             with self.store.lock:
-                gh = self.store.state["github"]
+                gh = self.store.state[self._state_key]
                 client_id = gh.get("client_id") or ""
                 repo = copy.deepcopy(gh.get("repo"))
                 device_id = self.store.state["device_id"]
@@ -543,15 +585,17 @@ class CloudSync:
                 if merged:
                     log.info("Merged changes from other devices (%d document(s)).", len(docs))
                 if pending:
-                    doc = self.store.export_backup()
+                    outgoing = self.store.export_backup_docs()
                     pushed_version = self.store.data_version
                 else:
-                    doc = None
+                    outgoing = {}
                     pushed_version = None
 
             pushed = False
-            if doc is not None:
-                self.client.push_backup(client_id, repo, device_id, doc)
+            if outgoing:
+                # Backups are split into one UTC+0 monthly document per device.
+                for month in sorted(outgoing):
+                    self.client.push_backup(client_id, repo, device_id, outgoing[month])
                 pushed = True
 
             now = time.time()
@@ -576,7 +620,7 @@ class CloudSync:
                 self._syncing = False
                 if epoch == self._epoch:
                     if auth_error is not None:
-                        message = str(auth_error) or "GitHub sign-in failed."
+                        message = str(auth_error) or f"{self._provider_name} sign-in failed."
                         self._connected = False
                         self._login_status = "error"
                         self._login_error = message
@@ -593,7 +637,7 @@ class CloudSync:
                 except Exception:
                     pass
             if auth_error is not None:
-                message = str(auth_error) or "GitHub sign-in failed."
+                message = str(auth_error) or f"{self._provider_name} sign-in failed."
                 with self.store.lock:
                     self.store.mark_sync_error(message)
             elif job_error is not None:

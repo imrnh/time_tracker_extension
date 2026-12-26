@@ -7,6 +7,7 @@ import logging
 import os
 import signal
 import threading
+import time
 from typing import Any
 
 import gi
@@ -22,12 +23,17 @@ from .constants import (
     DEFAULT_GITHUB_CLIENT_ID_FILE,
     EXTENSION_UUID,
     GITHUB_CLIENT_ID_ENV,
+    GOOGLE_KEYRING_KIND,
+    GOOGLE_KEYRING_LABEL,
+    KEYRING_KIND,
+    KEYRING_LABEL,
     INTERFACE,
     OBJECT_PATH,
 )
 from .github import GitHubClient
+from .google_drive import GoogleDriveClient
 from .store import Store, StoreError
-from .tokens import default_token_store
+from .tokens import MemoryTokenStore, default_token_store
 
 log = logging.getLogger(__name__)
 
@@ -62,6 +68,17 @@ INTROSPECTION_XML = f"""
       <arg type="s" direction="out"/>
     </method>
     <method name="StopTimer">
+      <arg type="s" direction="out"/>
+    </method>
+    <method name="SetMode">
+      <arg type="s" name="mode" direction="in"/>
+      <arg type="s" direction="out"/>
+    </method>
+    <method name="StartCountdown">
+      <arg type="d" name="duration_seconds" direction="in"/>
+      <arg type="s" direction="out"/>
+    </method>
+    <method name="CancelCountdown">
       <arg type="s" direction="out"/>
     </method>
     <method name="AddManualEntry">
@@ -110,6 +127,28 @@ INTROSPECTION_XML = f"""
     </method>
     <method name="DeleteTaskType">
       <arg type="s" name="task_type_id" direction="in"/>
+      <arg type="s" direction="out"/>
+    </method>
+    <method name="SetCloudProvider">
+      <arg type="s" name="provider" direction="in"/>
+      <arg type="s" direction="out"/>
+    </method>
+    <method name="SetWeekStart">
+      <arg type="s" name="day" direction="in"/>
+      <arg type="s" direction="out"/>
+    </method>
+    <method name="StartCloudLogin">
+      <arg type="s" name="provider" direction="in"/>
+      <arg type="s" name="client_id" direction="in"/>
+      <arg type="s" name="client_secret" direction="in"/>
+      <arg type="s" direction="out"/>
+    </method>
+    <method name="CancelCloudLogin">
+      <arg type="s" name="provider" direction="in"/>
+      <arg type="s" direction="out"/>
+    </method>
+    <method name="DisconnectCloud">
+      <arg type="s" name="provider" direction="in"/>
       <arg type="s" direction="out"/>
     </method>
     <method name="StartGitHubLogin">
@@ -162,22 +201,54 @@ class TimeTrackerService:
         clock=None,
         token_store: Any | None = None,
         client: GitHubClient | None = None,
+        google_client: Any | None = None,
+        google_token_store: Any | None = None,
         enable_extension: bool = True,
         start_worker: bool = True,
         default_client_id: str | None = None,
+        default_google_client_id: str | None = None,
     ) -> None:
         self.store = Store(data_dir, tz=tz, clock=clock)
         if client is None:
-            store_for_tokens = token_store if token_store is not None else default_token_store()
-            client = GitHubClient(token_store=store_for_tokens)
+            store_for_tokens = token_store if token_store is not None else default_token_store(
+                kind=KEYRING_KIND, label=KEYRING_LABEL
+            )
+            client = GitHubClient(token_store=store_for_tokens, clock=clock or time.time)
         self.default_client_id = (
             read_default_client_id() if default_client_id is None else default_client_id
         )
+        if default_google_client_id is None:
+            default_google_client_id = os.environ.get(
+                "GNOME_TIME_TRACKER_GOOGLE_CLIENT_ID", ""
+            ).strip()
+        if google_client is None:
+            if google_token_store is not None:
+                store_for_google = google_token_store
+            elif token_store is not None:
+                # Explicit token stores are used by tests and embedders. Do not
+                # share GitHub credentials with the Google provider or touch the
+                # real keyring implicitly in that case.
+                store_for_google = MemoryTokenStore()
+            else:
+                store_for_google = default_token_store(
+                    kind=GOOGLE_KEYRING_KIND, label=GOOGLE_KEYRING_LABEL
+                )
+            google_client = GoogleDriveClient(
+                token_store=store_for_google, clock=clock or time.time
+            )
         self.cloud = CloudSync(
             self.store,
             client,
             notify_callback=self._schedule_emit,
             default_client_id=self.default_client_id,
+            provider="github",
+        )
+        self.google_cloud = CloudSync(
+            self.store,
+            google_client,
+            notify_callback=self._schedule_emit,
+            default_client_id=default_google_client_id,
+            provider="google_drive",
         )
         self.enable_extension = enable_extension
         self._connection = None
@@ -190,20 +261,67 @@ class TimeTrackerService:
         self._ext_attempts = 0
         self._ext_timeout_id = 0
         self._ext_reply_pending = False
+        self._countdown_timeout_id = 0
         if start_worker:
             self.cloud.start()
+            self.google_cloud.start()
+        self._schedule_countdown_expiry()
 
     # ------------------------------------------------------------------ snapshot
+    def _cloud_for_provider(self, provider: str) -> CloudSync:
+        if provider == "github":
+            return self.cloud
+        if provider == "google_drive":
+            return self.google_cloud
+        raise StoreError("Choose GitHub or Google Drive.")
+
+    def _active_cloud(self) -> CloudSync:
+        with self.store.lock:
+            provider = self.store.state.get("cloud_provider", "github")
+        return self._cloud_for_provider(provider)
+
+    def _schedule_countdown_expiry(self) -> None:
+        if self._countdown_timeout_id:
+            try:
+                GLib.source_remove(self._countdown_timeout_id)
+            except Exception:
+                pass
+            self._countdown_timeout_id = 0
+        countdown = self.store.get_countdown()
+        if not countdown or self._stopped:
+            return
+        delay_ms = max(1, int((float(countdown["end_ts"]) - self.store.now()) * 1000) + 100)
+        try:
+            self._countdown_timeout_id = GLib.timeout_add(delay_ms, self._on_countdown_due)
+        except Exception as exc:  # pragma: no cover - GLib unavailable in unit tests
+            log.debug("Could not schedule countdown expiry: %s", exc)
+
+    def _on_countdown_due(self) -> bool:
+        self._countdown_timeout_id = 0
+        try:
+            if self.store.expire_countdown():
+                self._schedule_emit()
+        finally:
+            self._schedule_countdown_expiry()
+        return False
+
     def snapshot(self) -> dict[str, Any]:
+        self.store.expire_countdown()
         with self.store.lock:
             active = self.store.get_active()
             projects = self.store.active_projects_nested()
             pending = bool(self.store.state.get("sync_pending"))
             last_error = str(self.store.state.get("last_sync_error") or "")
+            provider = self.store.state.get("cloud_provider", "github")
+            mode = self.store.state.get("mode", "time_tracker")
+            countdown = self.store.get_countdown()
+            week_start = self.store.state.get("week_start", "saturday")
         github = self.cloud.github_snapshot()
-        flags = self.cloud.sync_flags()
-        repo = github.get("repo")
-        if not github.get("connected") or not repo:
+        google_drive = self.google_cloud.github_snapshot()
+        cloud = github if provider == "github" else google_drive
+        flags = self._active_cloud().sync_flags()
+        repo = cloud.get("repo")
+        if not cloud.get("connected") or not repo:
             sync = {
                 "state": "not_connected",
                 "label": "Not connected",
@@ -217,10 +335,18 @@ class TimeTrackerService:
             "version": 1,
             "now": self.store.now(),
             "active": active,
+            "countdown": countdown,
+            "mode": mode,
             "projects": projects,
             "sync": sync,
             "github": github,
-            "settings": {},
+            "google_drive": google_drive,
+            "cloud": cloud,
+            "cloud_provider": provider,
+            "settings": {
+                "cloud_provider": provider,
+                "week_start": week_start,
+            },
         }
 
     # ------------------------------------------------------------------ dispatch
@@ -238,10 +364,22 @@ class TimeTrackerService:
                 report = self.store.compute_report(period, offset)
                 return _loads_ok({"ok": True, "report": report})
             if method == "StartTimer":
+                if self.store.state.get("mode", "time_tracker") == "timer":
+                    return _loads_ok({"ok": False, "error": "Switch to Time Tracker mode before starting a tracked timer."})
                 self.store.start_timer(args[0], args[1], args[2], args[3])
                 return self._mutation_ok()
             if method == "StopTimer":
                 self.store.stop_timer()
+                return self._mutation_ok()
+            if method == "SetMode":
+                self.store.set_mode(args[0])
+                self._schedule_emit()
+                return _loads_ok({"ok": True, "snapshot": self.snapshot()})
+            if method == "StartCountdown":
+                self.store.start_countdown(args[0])
+                return self._mutation_ok()
+            if method == "CancelCountdown":
+                self.store.cancel_countdown()
                 return self._mutation_ok()
             if method == "AddManualEntry":
                 self.store.add_manual_entry(args[0], args[1], args[2], args[3], args[4])
@@ -270,6 +408,35 @@ class TimeTrackerService:
             if method == "DeleteTaskType":
                 self.store.delete_task_type(args[0])
                 return self._mutation_ok()
+            if method == "SetCloudProvider":
+                provider = args[0]
+                self._cloud_for_provider(provider)
+                self.store.set_cloud_provider(provider)
+                self._active_cloud().wake()
+                self._schedule_emit()
+                return _loads_ok({"ok": True, "snapshot": self.snapshot()})
+            if method == "SetWeekStart":
+                self.store.set_week_start(args[0])
+                self._schedule_emit()
+                return _loads_ok({"ok": True, "snapshot": self.snapshot()})
+            if method == "StartCloudLogin":
+                provider, client_id, client_secret = args[0], args[1], args[2]
+                cloud = self._cloud_for_provider(provider)
+                result = cloud.start_login(client_id, client_secret)
+                if result.get("ok"):
+                    self._schedule_emit()
+                return _loads_ok(result)
+            if method == "CancelCloudLogin":
+                cloud = self._cloud_for_provider(args[0])
+                result = cloud.cancel_login()
+                self._schedule_emit()
+                return _loads_ok(result)
+            if method == "DisconnectCloud":
+                cloud = self._cloud_for_provider(args[0])
+                result = cloud.disconnect()
+                if result.get("ok"):
+                    self._schedule_emit()
+                return _loads_ok(result)
             if method == "StartGitHubLogin":
                 result = self.cloud.start_login(args[0])
                 if result.get("ok"):
@@ -285,7 +452,7 @@ class TimeTrackerService:
                     self._schedule_emit()
                 return _loads_ok(result)
             if method == "SyncNow":
-                result = self.cloud.sync_now()
+                result = self._active_cloud().sync_now()
                 if result.get("ok"):
                     self._schedule_emit()
                 return _loads_ok(result)
@@ -305,7 +472,8 @@ class TimeTrackerService:
             return _loads_ok({"ok": False, "error": f"Could not complete {method}: {exc}"})
 
     def _mutation_ok(self) -> str:
-        self.cloud.wake()
+        self._active_cloud().wake()
+        self._schedule_countdown_expiry()
         self._schedule_emit()
         return _loads_ok({"ok": True, "snapshot": self.snapshot()})
 
@@ -466,6 +634,13 @@ class TimeTrackerService:
                 pass
             self._ext_timeout_id = 0
         self.cloud.stop()
+        self.google_cloud.stop()
+        if self._countdown_timeout_id:
+            try:
+                GLib.source_remove(self._countdown_timeout_id)
+            except Exception:
+                pass
+            self._countdown_timeout_id = 0
         connection = self._connection
         if connection is not None and self._reg_id:
             try:

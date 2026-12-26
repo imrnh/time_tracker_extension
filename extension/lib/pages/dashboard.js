@@ -24,7 +24,7 @@ const PERIODS = [
     {id: 'year', label: 'Yearly'},
 ];
 
-const BAR_TRACK_WIDTH = 430;
+const BAR_TRACK_WIDTH = 240;
 
 function formatError(res, fallback) {
     return res && typeof res.error === 'string' && res.error ? res.error : fallback;
@@ -102,7 +102,7 @@ export class DashboardPage {
             {x_expand: true}
         );
 
-        this.errorLabel = wrapLabel('', 'tt-error', 780);
+        this.errorLabel = wrapLabel('', 'tt-error', 0);
         this.errorLabel.hide();
 
         this.content = vbox('tt-dash-content');
@@ -171,7 +171,7 @@ export class DashboardPage {
 
         if (!this._loadedOnce) {
             clearChildren(this.content);
-            this.content.add_child(wrapLabel('Loading report…', 'tt-empty', 760));
+            this.content.add_child(wrapLabel('Loading report…', 'tt-empty', 0));
             this.periodLabel.text = 'Loading…';
         }
 
@@ -183,7 +183,7 @@ export class DashboardPage {
                 if (!this._loadedOnce) {
                     this.periodLabel.text = '';
                     clearChildren(this.content);
-                    this.content.add_child(wrapLabel('Report unavailable.', 'tt-empty', 760));
+                    this.content.add_child(wrapLabel('Report unavailable.', 'tt-empty', 0));
                 }
                 return;
             }
@@ -207,7 +207,7 @@ export class DashboardPage {
             this.content.add_child(wrapLabel(
                 'No tracked time in this period.',
                 'tt-empty',
-                760
+                0
             ));
             return;
         }
@@ -247,7 +247,7 @@ export class DashboardPage {
 
     _makeBarRow(labelText, seconds, maxSeconds) {
         const name = label(labelText, 'tt-bar-label', {
-            width: 210,
+            width: 150,
             x_expand: false,
             y_align: Clutter.ActorAlign.CENTER,
         });
@@ -272,7 +272,7 @@ export class DashboardPage {
         });
 
         const value = label(formatDuration(seconds), 'tt-bar-value', {
-            width: 78,
+            width: 64,
             x_expand: false,
             x_align: Clutter.ActorAlign.END,
             y_align: Clutter.ActorAlign.CENTER,

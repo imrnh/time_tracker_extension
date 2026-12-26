@@ -6,7 +6,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-VERSION="${VERSION:-0.1.1}"
+VERSION="${VERSION:-1.2}"
 ARCH="all"
 PKG="gnome-time-tracker"
 UUID="gnome-shell-time-tracker@local"
@@ -83,10 +83,10 @@ Architecture: $ARCH
 Depends: python3 (>= 3.10), python3-gi, gir1.2-glib-2.0, gir1.2-secret-1, gnome-shell (>= 50)
 Installed-Size: $INSTALLED_SIZE
 Maintainer: $MAINTAINER
-Description: top-bar time tracker with GitHub backup
+Description: top-bar time tracker with GitHub or Google Drive backup
  A GNOME Shell 50 popup time tracker with projects, task types, manual
  entries, daily/weekly/monthly/yearly reports, and automatic backup to a
- private GitHub repository. The popup is attached to the top-bar timer icon.
+ private GitHub repository or Google Drive app-data folder.
 EOF
 chmod 644 "$STAGE/DEBIAN/control"
 chmod 755 "$STAGE/DEBIAN"

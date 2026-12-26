@@ -163,7 +163,7 @@ export class TimeTrackerPanel {
 
         this.banner = hbox('tt-banner', [
             icon('dialog-warning-symbolic', {size: 16, styleClass: 'tt-icon tt-banner-icon'}),
-            wrapLabel('Background service is not running. Retrying…', 'tt-banner-text', 760),
+            wrapLabel('Background service is not running. Retrying…', 'tt-banner-text', 0),
         ], {x_expand: true});
         this.banner.hide();
 

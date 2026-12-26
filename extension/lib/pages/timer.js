@@ -63,26 +63,44 @@ export class TimerPage {
         this._loadSeq = 0;
         this._editToken = 0;
         this._deleteToken = 0;
-        this._entriesProjectId = null;
+        // History follows the start form's project until All projects is
+        // explicitly selected. '' is the all-projects filter value.
+        this._historyProjectId = '';
+        this._historyFollowProject = true;
+        // Timer-mode countdown state. Default mode is time_tracker.
+        this._mode = 'time_tracker';
+        this._countdown = null;
+        this._countdownBusy = false;
+        this._cancelCountdownBusy = false;
 
         this._buildForm();
         this._buildRunningArea();
         this._buildEntriesPanel();
+        this._buildCountdownArea();
 
+        this._historyDivider = divider('tt-divider tt-timer-history-divider');
+        this.entriesTitleRow.add_style_class_name('tt-timer-history-title');
         this.root.add_child(this.formBox);
         this.root.add_child(this.runningArea);
-        this.root.add_child(divider());
-        this.root.add_child(this.entriesTitle);
+        this.root.add_child(this.countdownArea);
+        this.root.add_child(this._historyDivider);
+        this.root.add_child(this.entriesTitleRow);
         this.root.add_child(this.entriesPanel);
 
         this.runningArea.hide();
         this.customBox.hide();
         this.formError.hide();
         this.runningError.hide();
+        this.countdownSetupBox.hide();
+        this.countdownRunningBox.hide();
+        this.countdownError.hide();
+        this.countdownRunningError.hide();
 
         this._updateDropdowns();
+        this._updateHistoryDropdown();
         this._updateStartState();
-        this._renderEntries(null, 'noproject');
+        this._renderEntries(null, 'loading');
+        this._updateMode();
     }
 
     _buildForm() {
@@ -105,18 +123,12 @@ export class TimerPage {
             onClick: anchor => this._openTypeDropdown(anchor),
         });
 
-        const dropdownRow = hbox(
-            'tt-row',
-            [this.projectDd.button, this.typeDd.button],
-            {x_expand: true}
-        );
-
         this.startFromDd = createDropdownButton({
             accessibleName: 'Start from',
             onClick: anchor => this._openStartFromDropdown(anchor),
         });
         this.startFromDd.setText('Start from: Now');
-        this.startFromDd.button.x_expand = false;
+        this.startFromDd.button.x_expand = true;
         this.startFromDd.button.add_style_class_name('tt-startfrom-btn');
 
         this.startHint = label('', 'tt-hint', {
@@ -143,13 +155,20 @@ export class TimerPage {
         });
         this.startBtn.connect('clicked', () => this._onStartClicked());
 
-        const startRow = hbox(
-            'tt-row',
+        // First row: task name with the round Start button beside it.
+        const taskRow = hbox(
+            'tt-row tt-timer-task-row',
+            [this.taskEntry, this.startBtn],
+            {x_expand: true}
+        );
+
+        // Second row: Project, Task Type, and Start from share one row.
+        const controlsRow = hbox(
+            'tt-row tt-timer-controls-row',
             [
+                this.projectDd.button,
+                this.typeDd.button,
                 this.startFromDd.button,
-                this.startHint,
-                spacer(true),
-                this.startBtn,
             ],
             {x_expand: true}
         );
@@ -179,11 +198,17 @@ export class TimerPage {
             {x_expand: true}
         );
 
-        this.formError = wrapLabel('', 'tt-error', 780);
+        this.formError = wrapLabel('', 'tt-error', 0);
 
         this.formBox = vbox(
-            'tt-form',
-            [this.taskEntry, dropdownRow, startRow, this.customBox, this.formError],
+            'tt-form tt-timer-form',
+            [
+                taskRow,
+                controlsRow,
+                this.startHint,
+                this.customBox,
+                this.formError,
+            ],
             {x_expand: true}
         );
     }
@@ -229,7 +254,7 @@ export class TimerPage {
             {x_expand: true}
         );
 
-        this.runningError = wrapLabel('', 'tt-error', 780);
+        this.runningError = wrapLabel('', 'tt-error', 0);
 
         this.runningArea = vbox(
             'tt-form',
@@ -240,19 +265,20 @@ export class TimerPage {
 
     _buildEntriesPanel() {
         this.entriesTitle = label('Previous entries', 'tt-section-title', {x_expand: true});
+        ellipsize(this.entriesTitle);
 
-        const header = hbox('tt-entry-cols tt-entry-head', [
-            label('Date', 'tt-entry-head-cell', {width: 84, x_expand: false}),
-            label('Task', 'tt-entry-head-cell', {x_expand: true}),
-            label('Task type', 'tt-entry-head-cell', {width: 118, x_expand: false}),
-            label('Time', 'tt-entry-head-cell', {width: 108, x_expand: false}),
-            label('Duration', 'tt-entry-head-cell', {
-                width: 74,
-                x_expand: false,
-                x_align: Clutter.ActorAlign.END,
-            }),
-            label('', 'tt-entry-head-cell', {width: 64, x_expand: false}),
-        ], {x_expand: true});
+        this.historyDd = createDropdownButton({
+            accessibleName: 'History project filter',
+            onClick: anchor => this._openHistoryDropdown(anchor),
+        });
+        this.historyDd.button.x_expand = false;
+        this.historyDd.button.add_style_class_name('tt-history-toggle');
+
+        this.entriesTitleRow = hbox(
+            'tt-row',
+            [this.entriesTitle, this.historyDd.button],
+            {x_expand: true}
+        );
 
         this.entriesList = vbox('tt-entries-list');
         const scroll = makeScroll(this.entriesList, {
@@ -262,11 +288,78 @@ export class TimerPage {
             vPolicy: St.PolicyType.AUTOMATIC,
         });
 
-        this.entriesPanel = vbox('tt-entries-panel', [
-            header,
-            divider(),
-            scroll,
-        ], {x_expand: true, y_expand: true});
+        this.entriesPanel = vbox('tt-entries-panel', [scroll], {
+            x_expand: true,
+            y_expand: true,
+        });
+    }
+
+    _buildCountdownArea() {
+        // --- Countdown setup form ---
+        this.countdownDurationEntry = entryField({
+            hint: 'Minutes',
+            text: '60',
+            width: 100,
+            xExpand: false,
+            accessibleName: 'Countdown duration in minutes',
+            onChanged: () => this._onCountdownFormChanged(),
+            onActivate: () => this._onStartCountdownClicked(),
+        });
+
+        this.countdownStartBtn = button('Start countdown', {
+            styleClass: 'tt-btn tt-primary',
+            onClicked: () => this._onStartCountdownClicked(),
+        });
+
+        this.countdownError = wrapLabel('', 'tt-error', 0);
+
+        this.countdownSetupBox = vbox(
+            'tt-form',
+            [
+                label('Timer', 'tt-section-title', {x_expand: true}),
+                label('Set a countdown duration.', 'tt-muted', {x_expand: true}),
+                hbox('tt-row', [
+                    this.countdownDurationEntry,
+                    label('Minutes', 'tt-muted'),
+                ], {x_expand: true}),
+                hbox('tt-row', [spacer(true), this.countdownStartBtn], {x_expand: true}),
+                this.countdownError,
+            ],
+            {x_expand: true}
+        );
+
+        // --- Countdown running card ---
+        this.countdownTime = label('00:00', 'tt-h1 tt-countdown-time');
+        this.countdownRemainingLabel = label('Time remaining', 'tt-muted', {x_expand: true});
+
+        this.countdownCancelBtn = button('Cancel', {
+            styleClass: 'tt-btn',
+            onClicked: () => this._onCancelCountdownClicked(),
+        });
+
+        this.countdownRunningError = wrapLabel('', 'tt-error', 0);
+
+        const countdownCard = hbox(
+            'tt-running-card',
+            [
+                vbox('tt-running-info', [this.countdownRemainingLabel], {x_expand: true}),
+                this.countdownTime,
+                this.countdownCancelBtn,
+            ],
+            {x_expand: true}
+        );
+
+        this.countdownRunningBox = vbox(
+            'tt-form',
+            [countdownCard, this.countdownRunningError],
+            {x_expand: true}
+        );
+
+        this.countdownArea = vbox(
+            'tt-page-countdown',
+            [this.countdownSetupBox, this.countdownRunningBox],
+            {x_expand: true, y_expand: true}
+        );
     }
 
     _selectedProject() {
@@ -311,23 +404,24 @@ export class TimerPage {
             }
         }
 
+        this._mode = snapshot?.mode === 'timer' ? 'timer' : 'time_tracker';
+        this._countdown = snapshot?.countdown || null;
+
+        if (this._historyFollowProject)
+            this._historyProjectId = this._projectId || '';
+        if (!this._historyFollowProject && this._historyProjectId &&
+            !this._projects.some(item => item.id === this._historyProjectId)) {
+            // The filtered project was archived or deleted; fall back to all.
+            this._historyProjectId = '';
+            this._historyFollowProject = true;
+        }
+
         this._updateDropdowns();
+        this._updateHistoryDropdown();
         this._setActive(active);
         this._updateStartState();
-        this._syncEntriesPlaceholder();
-    }
-
-    _syncEntriesPlaceholder() {
-        const project = this._selectedProject();
-        if (!project) {
-            if (this._entriesProjectId !== null) {
-                this._entriesProjectId = null;
-                this._renderEntries(null, 'noproject');
-            }
-        } else if (this._entriesProjectId !== project.id) {
-            this._entriesProjectId = project.id;
-            this._renderEntries(null, 'loading');
-        }
+        this._updateCountdownState();
+        this._updateMode();
     }
 
     _updateDropdowns() {
@@ -342,14 +436,63 @@ export class TimerPage {
             const type = project.task_types.find(item => item.id === this._typeId);
             this.typeDd.setText(type ? type.name : 'Task Type', !type);
         }
+    }
 
-        this.entriesTitle.text = project
+    _updateHistoryDropdown() {
+        const all = this._historyProjectId === '';
+        const project = all
+            ? null
+            : this._projects.find(item => item.id === this._historyProjectId) || null;
+        this.historyDd.setText(!all && project ? project.name : 'All projects');
+        this.entriesTitle.text = !all && project
             ? `Previous entries — ${project.name}`
-            : 'Previous entries';
+            : 'Previous entries — All projects';
+    }
+
+    _openHistoryDropdown(anchor) {
+        if (this._destroyed)
+            return;
+        const items = [
+            {
+                label: 'All projects',
+                selected: this._historyProjectId === '',
+                onActivate: () => this._selectHistoryProject(''),
+            },
+            ...this._projects.map(project => ({
+                label: project.name,
+                selected: project.id === this._historyProjectId,
+                onActivate: () => this._selectHistoryProject(project.id),
+            })),
+        ];
+        this.ctx.overlay.openDropdown({
+            anchor,
+            items,
+            emptyText: 'No projects yet.',
+            note: 'History covers the last 30 days. This filter does not change the start form above.',
+        });
+    }
+
+    _selectHistoryProject(id) {
+        if (this._destroyed)
+            return;
+        if (id !== '' && !this._projects.some(project => project.id === id))
+            return;
+        if (this._historyProjectId === id && this._historyFollowProject === (id !== ''))
+            return;
+        this._historyProjectId = id;
+        this._historyFollowProject = id !== '';
+        this._updateHistoryDropdown();
+        this._renderEntries(null, 'loading');
+        this.refresh();
     }
 
     _setActive(active) {
         this._active = active || null;
+        if (this._mode !== 'time_tracker') {
+            // In timer mode the tracking form/running area stays hidden;
+            // _updateMode handles visibility.
+            return;
+        }
         if (this._active) {
             this.formBox.hide();
             this.runningArea.show();
@@ -357,6 +500,10 @@ export class TimerPage {
             const project = this._projects.find(item => item.id === this._active.project_id);
             const type = project?.task_types.find(item => item.id === this._active.task_type_id);
             this.runningMeta.text = `${project?.name || 'Unknown project'} · ${type?.name || 'Unknown task type'}`;
+            // The stop button is disabled while a stop request is in flight and
+            // after a successful stop until the next snapshot. Re-enable it
+            // whenever a timer is shown so it never stays disabled.
+            setEnabled(this.stopBtn, !this._stopBusy);
             this._tickRunning();
         } else {
             this.runningArea.hide();
@@ -375,12 +522,145 @@ export class TimerPage {
             this.runningTime.text = text;
     }
 
+    _updateMode() {
+        if (this._destroyed)
+            return;
+        const isTimer = this._mode === 'timer';
+
+        // Tracking-mode widgets
+        this.formBox.visible = !isTimer && !this._active;
+        this.runningArea.visible = !isTimer && !!this._active;
+
+        // History widgets only in time_tracker mode
+        this._historyDivider.visible = !isTimer;
+        this.entriesTitleRow.visible = !isTimer;
+        this.entriesPanel.visible = !isTimer;
+
+        // Countdown widgets only in timer mode
+        this.countdownArea.visible = isTimer;
+        if (isTimer) {
+            if (this._countdown) {
+                this.countdownSetupBox.hide();
+                this.countdownRunningBox.show();
+                setEnabled(this.countdownCancelBtn, !this._cancelCountdownBusy);
+                this._tickCountdown();
+            } else {
+                this.countdownRunningBox.hide();
+                this.countdownSetupBox.show();
+                this._updateCountdownState();
+            }
+        }
+    }
+
+    _updateCountdownState() {
+        if (this._destroyed)
+            return;
+        const text = this.countdownDurationEntry.text.trim();
+        const minutes = Number(text);
+        let hint = '';
+        if (!text)
+            hint = 'Enter a duration.';
+        else if (!Number.isFinite(minutes) || minutes <= 0)
+            hint = 'Enter a positive number of minutes.';
+        else if (minutes > 10080)
+            hint = 'Duration cannot exceed 7 days (10080 minutes).';
+
+        this._validCountdown = hint === '';
+        this._countdownSeconds = this._validCountdown ? minutes * 60 : 0;
+
+        setEnabled(this.countdownStartBtn, this._validCountdown && !this._countdownBusy);
+    }
+
+    _tickCountdown() {
+        if (this._destroyed || !this._countdown)
+            return;
+        const endTs = Number(this._countdown.end_ts || 0);
+        const remaining = Math.max(0, Math.ceil(endTs - Date.now() / 1000));
+        const text = formatClock(remaining);
+        if (this.countdownTime.text !== text)
+            this.countdownTime.text = text;
+    }
+
+    _onCountdownFormChanged() {
+        if (this._destroyed)
+            return;
+        showMessage(this.countdownError, '');
+        setFieldInvalid(this.countdownDurationEntry, false);
+        this._updateCountdownState();
+    }
+
+    async _onStartCountdownClicked() {
+        if (this._destroyed || this._countdownBusy)
+            return;
+        this._updateCountdownState();
+        if (!this._validCountdown) {
+            setFieldInvalid(this.countdownDurationEntry, true);
+            showMessage(this.countdownError, 'Enter a valid duration.');
+            return;
+        }
+
+        this._countdownBusy = true;
+        setEnabled(this.countdownStartBtn, false);
+        showMessage(this.countdownError, '');
+        setFieldInvalid(this.countdownDurationEntry, false);
+
+        let res;
+        try {
+            res = await this.ctx.mutate('StartCountdown', new GLib.Variant('(d)', [this._countdownSeconds]));
+        } finally {
+            this._countdownBusy = false;
+        }
+        if (this._destroyed)
+            return;
+
+        if (!res || !res.ok) {
+            setFieldInvalid(this.countdownDurationEntry, true);
+            showMessage(this.countdownError, formatError(res, 'Could not start the countdown.'));
+            this._updateCountdownState();
+            return;
+        }
+        // Keep the panel open so the running remaining time is visible.
+        // The snapshot will switch to the running card via _updateMode.
+    }
+
+    async _onCancelCountdownClicked() {
+        if (this._destroyed || this._cancelCountdownBusy)
+            return;
+        this._cancelCountdownBusy = true;
+        setEnabled(this.countdownCancelBtn, false);
+        showMessage(this.countdownRunningError, '');
+
+        let res;
+        try {
+            res = await this.ctx.mutate('CancelCountdown', null);
+        } finally {
+            this._cancelCountdownBusy = false;
+        }
+        if (this._destroyed)
+            return;
+
+        if (!res || !res.ok) {
+            setEnabled(this.countdownCancelBtn, true);
+            showMessage(this.countdownRunningError, formatError(res, 'Could not cancel the countdown.'));
+        }
+    }
+
     tick() {
-        this._tickRunning();
+        if (this._mode === 'timer')
+            this._tickCountdown();
+        else
+            this._tickRunning();
     }
 
     focusInput() {
-        if (this._destroyed || this._active)
+        if (this._destroyed)
+            return;
+        if (this._mode === 'timer') {
+            if (!this._countdown)
+                this.countdownDurationEntry.grab_key_focus();
+            return;
+        }
+        if (this._active)
             return;
         this.taskEntry.grab_key_focus();
     }
@@ -527,9 +807,12 @@ export class TimerPage {
         showMessage(this.formError, '');
         this._updateDropdowns();
         this._updateStartState();
-        this._entriesProjectId = null;
-        this._renderEntries(null, 'loading');
-        this.refresh();
+        if (this._historyFollowProject && this._historyProjectId !== id) {
+            this._historyProjectId = id;
+            this._updateHistoryDropdown();
+            this._renderEntries(null, 'loading');
+            this.refresh();
+        }
     }
 
     _selectType(id) {
@@ -628,15 +911,16 @@ export class TimerPage {
     refresh() {
         if (this._destroyed)
             return;
-        const seq = ++this._loadSeq;
-        const project = this._selectedProject();
-        if (!project) {
-            this._renderEntries(null, 'noproject');
+        // Avoid fetching history while in timer mode; the history panel is
+        // hidden there. When returning to time_tracker mode, setSnapshot
+        // triggers a refresh via _updateMode.
+        if (this._mode === 'timer')
             return;
-        }
-
-        this._entriesProjectId = project.id;
-        this.ctx.call('GetEntries', new GLib.Variant('(s)', [project.id])).then(res => {
+        const seq = ++this._loadSeq;
+        // An empty project id asks the service for all projects; the service
+        // already limits the result to the last 30 local days, newest first.
+        const projectId = this._historyProjectId;
+        this.ctx.call('GetEntries', new GLib.Variant('(s)', [projectId])).then(res => {
             if (this._destroyed || seq !== this._loadSeq)
                 return;
             if (!res || !res.ok) {
@@ -652,91 +936,144 @@ export class TimerPage {
             return;
         clearChildren(this.entriesList);
 
-        if (state === 'noproject') {
-            this.entriesList.add_child(wrapLabel(
-                'Select a project to see its entries.',
-                'tt-empty',
-                760
-            ));
-            return;
-        }
         if (state === 'loading') {
-            this.entriesList.add_child(wrapLabel('Loading entries…', 'tt-empty', 760));
+            this.entriesList.add_child(wrapLabel('Loading entries…', 'tt-empty', 0));
             return;
         }
         if (state === 'error') {
-            this.entriesList.add_child(wrapLabel(error || 'Could not load entries.', 'tt-empty tt-error', 760));
+            this.entriesList.add_child(wrapLabel(error || 'Could not load entries.', 'tt-empty tt-error', 0));
             return;
         }
         if (!entries || entries.length === 0) {
             this.entriesList.add_child(wrapLabel(
-                'No entries for this project yet.',
+                this._historyProjectId
+                    ? 'No entries for this project yet.'
+                    : 'No entries in the last 30 days.',
                 'tt-empty',
-                760
+                0
             ));
             return;
         }
 
-        for (const entry of entries)
+        // The service already sorts newest first, so rows stay in order and a
+        // new local-day heading appears whenever the day changes.
+        let currentDay = null;
+        for (const entry of entries) {
+            const parts = splitLocalEpoch(entry.start_ts);
+            const day = parts?.date || formatDateYMD(entry.start_ts);
+            if (day !== currentDay) {
+                currentDay = day;
+                this.entriesList.add_child(label(day, 'tt-entry-day', {x_expand: true}));
+            }
             this.entriesList.add_child(this._makeEntryRow(entry));
+        }
     }
 
     _makeEntryRow(entry) {
-        const dateLabel = label(formatDateYMD(entry.start_ts), 'tt-entry-cell tt-entry-muted', {
-            width: 84,
-            x_expand: false,
-            y_align: Clutter.ActorAlign.CENTER,
-        });
-
-        const taskLabel = label(entry.task_name || '(no task name)', 'tt-entry-cell tt-entry-strong', {
+        const taskLabel = label(entry.task_name || '(no task name)', 'tt-entry-task', {
             x_expand: true,
             y_align: Clutter.ActorAlign.CENTER,
         });
         ellipsize(taskLabel);
 
-        const typeLabel = label(entry.task_type_name || 'Unknown task type', 'tt-entry-cell tt-entry-muted', {
-            width: 118,
+        const metaLabel = label(
+            `${entry.project_name || 'Unknown project'} | ${entry.task_type_name || 'Unknown task type'}`,
+            'tt-entry-meta',
+            {x_expand: true, y_align: Clutter.ActorAlign.CENTER}
+        );
+        ellipsize(metaLabel);
+
+        const timeLabel = label(formatTimeRange(entry.start_ts, entry.end_ts), 'tt-entry-time', {
+            width: 96,
             x_expand: false,
             y_align: Clutter.ActorAlign.CENTER,
         });
-        ellipsize(typeLabel);
-
-        const timeLabel = label(formatTimeRange(entry.start_ts, entry.end_ts), 'tt-entry-cell tt-entry-muted', {
-            width: 108,
-            x_expand: false,
-            y_align: Clutter.ActorAlign.CENTER,
-        });
-
-        const durationLabel = label(formatDuration(entry.duration), 'tt-entry-cell tt-entry-value', {
-            width: 74,
+        const durationLabel = label(formatDuration(entry.duration), 'tt-entry-duration', {
+            width: 62,
             x_expand: false,
             x_align: Clutter.ActorAlign.END,
             y_align: Clutter.ActorAlign.CENTER,
         });
 
+        const taskLine = hbox('tt-entry-card-line', [taskLabel], {x_expand: true});
+        const metaLine = hbox('tt-entry-card-line', [
+            metaLabel,
+            timeLabel,
+            durationLabel,
+        ], {x_expand: true});
+
+        // The card body is one button; edit/delete remain sibling actions.
+        const mainBtn = new St.Button({
+            style_class: 'tt-entry-main',
+            can_focus: true,
+            reactive: true,
+            x_expand: true,
+            child: vbox('tt-entry-card-lines', [taskLine, metaLine], {
+                x_expand: true,
+            }),
+            accessible_name: `Reuse entry ${entry.task_name || ''}`.trim(),
+        });
+        mainBtn.taskLabel = taskLabel;
+        mainBtn.connect('clicked', () => this._onEntryActivated(entry));
+
         const editBtn = iconButton('document-edit-symbolic', {
             styleClass: 'tt-icon-btn tt-row-action',
-            iconSize: 14,
+            iconSize: 13,
             accessibleName: 'Edit entry',
             onClicked: () => this._openEditDialog(entry),
         });
         const deleteBtn = iconButton('user-trash-symbolic', {
             styleClass: 'tt-icon-btn tt-row-action',
-            iconSize: 14,
+            iconSize: 13,
             accessibleName: 'Delete entry',
             onClicked: () => this._confirmDelete(entry),
         });
-        const actions = hbox('tt-row-tight', [editBtn, deleteBtn], {
-            width: 64,
+        const actions = hbox('tt-entry-actions', [editBtn, deleteBtn], {
+            width: 58,
             x_align: Clutter.ActorAlign.END,
             y_align: Clutter.ActorAlign.CENTER,
         });
 
-        return hbox(
-            'tt-entry-cols tt-entry-row',
-            [dateLabel, taskLabel, typeLabel, timeLabel, durationLabel, actions],
-            {x_expand: true}
-        );
+        return hbox('tt-entry-row', [mainBtn, actions], {x_expand: true});
+    }
+
+    _onEntryActivated(entry) {
+        if (this._destroyed)
+            return;
+        if (this._active) {
+            // The start form is hidden while a timer runs; do not touch it.
+            showMessage(this.runningError, 'Stop the running timer before reusing an entry.');
+            return;
+        }
+
+        const project = this._projects.find(item => item.id === entry.project_id);
+        if (!project) {
+            showMessage(
+                this.formError,
+                `Project “${entry.project_name || 'Unknown project'}” is archived and cannot be reused.`
+            );
+            return;
+        }
+        const type = project.task_types.find(item => item.id === entry.task_type_id);
+        if (!type) {
+            showMessage(
+                this.formError,
+                `Task type “${entry.task_type_name || 'Unknown task type'}” is archived and cannot be reused.`
+            );
+            return;
+        }
+
+        this.taskEntry.text = entry.task_name || '';
+        this._projectId = project.id;
+        this._typeId = type.id;
+        this._setStartMode('now');
+        this._updateDropdowns();
+        this._updateStartState();
+
+        if (this._validStart)
+            this.startBtn.grab_key_focus();
+        else
+            this.taskEntry.grab_key_focus();
     }
 
     _openEditDialog(entry) {
@@ -1093,6 +1430,7 @@ export class TimerPage {
         this._projects = [];
         this._snapshot = null;
         this._active = null;
+        this._countdown = null;
         this.ctx = null;
     }
 }

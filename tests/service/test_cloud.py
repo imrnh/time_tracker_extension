@@ -6,7 +6,7 @@ import time
 import unittest
 from zoneinfo import ZoneInfo
 
-from fakes import FakeCloudClient, wait_until
+from fakes import FakeCloudClient, FakeGoogleCloudClient, wait_until
 
 from gnome_time_tracker.cloud import CloudSync
 from gnome_time_tracker.github import AuthError, DeviceFlowError, GitHubError
@@ -238,6 +238,55 @@ class CloudSyncTests(unittest.TestCase):
             wait_until(lambda: bool(self.store.state["github"].get("repo")), timeout=3.0),
             "repository setup did not finish",
         )
+
+    def test_google_drive_login_uses_app_data_and_syncs_without_repo_setup(self):
+        self.cloud.stop()
+        google = FakeGoogleCloudClient(MemoryTokenStore())
+        google.flow_interval = 0.02
+        google.poll_results = [valid_tokens()]
+        self.cloud = CloudSync(
+            self.store,
+            google,
+            notify_callback=lambda: None,
+            provider="google_drive",
+        )
+        self.store.set_cloud_provider("google_drive")
+        self.cloud.start()
+
+        self.assertTrue(self.cloud.start_login("google-cid", "google-secret")["ok"])
+        self.assertEqual(google.configured, ("google-cid", "google-secret"))
+        self.assertTrue(
+            wait_until(lambda: self.cloud.github_snapshot()["connected"], timeout=4.0),
+            "Google login flow did not complete",
+        )
+
+        def google_ready():
+            with self.store.lock:
+                repo = self.store.state["google_drive"].get("repo")
+                pending = self.store.state.get("sync_pending")
+                error = self.store.state.get("last_sync_error")
+            flags = self.cloud.sync_flags()
+            return bool(repo) and not pending and not error and not flags["syncing"] and not flags["pull_needed"]
+
+        self.assertTrue(wait_until(google_ready, timeout=4.0), "Google backup did not finish")
+        snap = self.cloud.github_snapshot()
+        self.assertEqual(snap["login"], "person@example.com")
+        self.assertEqual(snap["repo"]["full_name"], "Google Drive · App Data")
+        self.assertEqual(snap["repo"]["branch"], "appDataFolder")
+        self.assertEqual(google.create_calls, [])
+        self.assertEqual(len(google.pushed), 1)
+        self.assertIsNone(self.store.state["github"].get("repo"))
+
+        # Changes made while another provider is selected must not trigger an
+        # unselected Google backup worker.
+        self.store.set_cloud_provider("github")
+        self.store.add_project("GitHub-only change")
+        self.cloud.wake()
+        time.sleep(0.25)
+        self.assertEqual(len(google.pushed), 1)
+        self.store.set_cloud_provider("google_drive")
+        self.assertTrue(self.cloud.sync_now()["ok"])
+        self.assertTrue(wait_until(lambda: len(google.pushed) == 2, timeout=3.0))
 
     def test_auth_error_marks_reconnect_needed(self):
         self._connected_cloud()

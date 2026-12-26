@@ -192,3 +192,23 @@ class FakeCloudClient:
             stored = json.loads(json.dumps(doc))
             self.pushed.append(stored)
             return {"commit": {"sha": "fake"}}
+
+
+class FakeGoogleCloudClient(FakeCloudClient):
+    """CloudSync fake with the Google configuration hook."""
+
+    def __init__(self, token_store: Any) -> None:
+        super().__init__(token_store)
+        self.configured: tuple[str, str] | None = None
+        self.user_login = "person@example.com"
+
+    def configure(self, client_id: str, client_secret: str) -> None:
+        self.configured = (client_id, client_secret)
+
+    def start_device_flow(self, client_id: str):
+        flow = super().start_device_flow(client_id)
+        flow.update({
+            "user_code": "",
+            "verification_uri": "https://accounts.google.com/o/oauth2/v2/auth?fake=1",
+        })
+        return flow

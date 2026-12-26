@@ -13,8 +13,8 @@ import {
     wrapLabel,
 } from './widgets.js';
 
-export const PANEL_WIDTH = 900;
-export const PANEL_HEIGHT = 640;
+export const PANEL_WIDTH = 740;
+export const PANEL_HEIGHT = 530;
 
 /**
  * Owns the in-panel overlay layers:

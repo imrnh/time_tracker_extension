@@ -1,12 +1,16 @@
 SHELL := /bin/bash
-VERSION ?= 0.1.1
+VERSION ?= 1.2
 
 .PHONY: test test-service test-extension syntax deb clean
 
 test: test-service test-extension
 
 test-service:
-	PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=service python3 -m unittest discover -s tests/service -q
+	@if command -v dbus-run-session >/dev/null 2>&1; then \
+		dbus-run-session -- env PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=service python3 -m unittest discover -s tests/service -q; \
+	else \
+		PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=service python3 -m unittest discover -s tests/service -q; \
+	fi
 
 test-extension:
 	TZ=UTC gjs -m tests/extension/test_helpers.js
